@@ -28,22 +28,30 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
-    "icon": ["icons/icon.ico", "icons/icon.png", "icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns"],
-     "shortDescription": "简书",
-    "resources": {
-      "../scripts/tts-worker.mjs": "scripts/tts-worker.mjs",
-      "../node_modules/msedge-tts/**/*": "node_modules/msedge-tts/",
-      "../node_modules/ws/**/*": "node_modules/ws/"
-    },
-     "windows": {
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png",
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "shortDescription": "简书",
+    "resources": [],
+    "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "sidebarImage": "icons/sidebarImage.bmp",
-        "languages": ["SimpChinese"],
+        "languages": [
+          "SimpChinese"
+        ],
         "displayLanguageSelector": false
       },
       "wix": {
