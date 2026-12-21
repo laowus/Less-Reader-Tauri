@@ -1,0 +1,35 @@
+﻿{
+  "name": "hreader",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "tauri dev": "tauri dev",
+    "sync:pdfjs": "node scripts/sync-pdfjs.mjs",
+    "dev": "npm run sync:pdfjs && vite",
+    "build": "npm run sync:pdfjs && vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "prepare": "node scripts/sync-pdfjs.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2",
+    "@zip.js/zip.js": "^2.28.0",
+    "lucide-vue-next": "^0.577.0",
+    "msedge-tts": "^2.1.1",
+    "pdfjs-dist": "^4.10.38",
+    "vue": "^3.5.13",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "foliate-js": "^1.0.1",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16",
+    "vue-tsc": "^3.3.5",   
+     "prettier": "^3.10.2"
+  }
+}
