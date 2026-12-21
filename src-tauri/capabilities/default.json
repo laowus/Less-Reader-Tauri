@@ -20,6 +20,7 @@
     "core:window:allow-create",
     "core:webview:allow-create-webview-window",
     "opener:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "websocket:default"
   ]
 }

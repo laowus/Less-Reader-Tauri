@@ -1,6 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+﻿import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { onBeforeUnmount, ref } from "vue";
+import { audioToBase64, fetchEdgeSpeechCached } from "./edgeTts";
 import {
   adjacentBlock,
   atBookEnd,
@@ -132,6 +133,14 @@ export async function loadSystemVoices() {
   } catch (e) {
     console.warn("[tts] load system voices failed", e);
   }
+}
+
+function normalizeRate(rate: string): string {
+  const raw = String(rate ?? "").trim();
+  const m = raw.match(/^([+-]?)([\d.]+)(%?)$/);
+  if (!m) return "+0%";
+  const sign = m[1] === "-" ? "-" : "+";
+  return `${sign}${Math.round(parseFloat(m[2]!))}%`;
 }
 
 function pickFallbackVoice(sysLang: string): string {
@@ -389,36 +398,27 @@ async function requestNext() {
       } catch (e) {
         console.warn("[tts] system speak failed, fallback to edge", e);
         systemFailed = true;
-        const fb = pickFallbackVoice(voiceOpt.lang);
-        try {
-          await invoke("tts_speak", {
-            id,
-            text: chunk.text,
-            voice: fb,
-            rate: ttsRate.value,
-          });
-          continue;
-        } catch (e2) {
-          console.warn("[tts] fallback speak failed", e2);
-          ttsError.value = friendlyError(String(e2));
-          ttsSpeaking.value = false;
-          activeId = null;
-          return;
-        }
       }
     }
     try {
-      await invoke("tts_speak", {
-        id,
+      const edgeVoice = voiceOpt?.system
+        ? findVoice(pickFallbackVoice(voiceOpt.lang))
+        : voiceOpt;
+      const payload = await fetchEdgeSpeechCached({
+        lang: edgeVoice?.lang || "zh-CN",
         text: chunk.text,
-        voice: ttsVoice.value,
-        rate: ttsRate.value,
+        voice: edgeVoice?.short || ttsVoice.value,
+        rate: normalizeRate(ttsRate.value),
       });
+      if (gen !== runGen) return;
+      await onResult({ id, audio: audioToBase64(payload.audio) });
+      continue;
     } catch (e) {
-      console.warn("[tts] speak failed", e);
+      console.warn("[tts] edge speak failed", e);
       ttsError.value = friendlyError(String(e));
       ttsSpeaking.value = false;
       activeId = null;
+      return;
     }
   }
 }
@@ -497,7 +497,6 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
   queue = [];
   releasePending();
   if (audio) audio.pause();
-  invoke("tts_cancel").catch(() => {});
   followPaused = false;
   let block: Element | null = null;
   let startSent = 0;
@@ -560,7 +559,6 @@ export function pauseSpeak() {
   ttsPlaying.value = false;
   activeId = null;
   audio?.pause();
-  invoke("tts_cancel").catch(() => {});
   rememberPosition(true);
   clearHighlight();
 }
@@ -599,7 +597,6 @@ export async function speakFromBlock(delta: 1 | -1) {
   queue = [];
   releasePending();
   audio?.pause();
-  invoke("tts_cancel").catch(() => {});
   await followSentence(block, 0);
   speakingBlock = block;
   speakingSentIndex = 0;
@@ -654,7 +651,6 @@ export function stopSpeak() {
     audio.removeAttribute("src");
     audio.load();
   }
-  invoke("tts_cancel").catch(() => {});
   clearHighlight();
 }
 

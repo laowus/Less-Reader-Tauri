@@ -44,6 +44,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_websocket::init())
         .manage(OpenedFile(Mutex::new(HashMap::new())))
         .manage(tts::init())
         .invoke_handler(tauri::generate_handler![
@@ -51,9 +52,6 @@ pub fn run() {
             read_opened_file,
             release_opened_file,
             fonts::list_system_fonts,
-            tts::tts_speak,
-            tts::tts_cancel,
-            tts::tts_available,
             tts::tts_system_voices,
             tts::tts_system_speak
         ])
