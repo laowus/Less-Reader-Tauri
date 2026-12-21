@@ -1,4 +1,4 @@
-# 简阅 Less Reader
+# <div align='center'><img src="https://github.com/laowus/Less-Reader/blob/main/public/icon.png" width="100" height="100"><br/>简书 Less Reader</div>
 
 一款基于 **Tauri 2 + Vue 3 + TypeScript** 开发的电子书阅读器。
 
