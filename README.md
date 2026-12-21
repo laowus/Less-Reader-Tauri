@@ -15,8 +15,8 @@
 - **排版**：字号、行高、页边距、字体选择，字体列表读取系统已安装字体；翻页模式 / 滚动模式切换、单栏 / 双栏。
 - **阅读辅助**：目录导航、阅读进度、CFI 定位、选中文本复制 CFI。
 - **语音朗读**：
-  - **Edge TTS**：通过独立 Node 子进程驱动 `msedge-tts`，流式返回音频，支持音色与语速设置。
-  - **系统语音**：调用操作系统内置语音合成。
+  - **Edge 语音**：在前端直接连接语音服务获取音频流，支持音色与语速设置，无需额外运行时。
+  - **系统语音**：调用操作系统内置语音合成，离线可用。
   - 支持暂停 / 继续 / 跳过 / 停止，并显示朗读进度与当前朗读文本。
   - 朗读窗口可独立置顶显示，便于边阅读边听。
 - **TXT / HTML**：自动转换为可阅读的内部书本，TXT 支持章节识别。
@@ -33,13 +33,13 @@
 | 电子书渲染 | [foliate-js](https://github.com/johnfactotum/foliate-js) |
 | PDF 渲染 | pdfjs-dist |
 | 图标 | lucide-vue-next |
-| 朗读 | msedge-tts（Node 子进程）+ Tauri 系统语音命令 |
+| 朗读 | 前端 WebSocket 语音合成 + Tauri 系统语音命令 |
 | 系统字体 | font-enumeration（Rust） |
 | 打包 | Tauri CLI（NSIS / MSI） |
 
 ## 环境要求
 
-- [Node.js](https://nodejs.org/)（含 `npm`；朗读引擎依赖 `node` 可执行文件）
+- [Node.js](https://nodejs.org/)（含 `npm`，仅构建需要；应用运行时不依赖 Node）
 - [Rust](https://www.rust-lang.org/tools/install) 与 Cargo
 - Tauri 的系统依赖（Windows 上为 WebView2 与 MSVC 构建工具）
 
@@ -71,7 +71,6 @@ npm run tauri build
 ```
 hreader/
 ├─ scripts/
-│  ├─ tts-worker.mjs          # Edge TTS Node 子进程（stdin/stdout JSON 通信）
 │  └─ sync-pdfjs.mjs          # 复制 pdfjs 的 cmaps / standard_fonts
 ├─ public/pdfjs/              # 运行时 PDF 资源（由 sync-pdfjs 生成）
 ├─ src/
@@ -86,6 +85,7 @@ hreader/
 │  │  ├─ useLibrary.ts        # 书架状态与持久化
 │  │  ├─ useReader.ts         # 阅读状态：目录、翻页、进度、CFI
 │  │  ├─ useTts.ts            # 朗读控制与进度
+│  │  ├─ edgeTts.ts           # 在线语音合成与音频流解析
 │  │  ├─ txt.ts               # TXT 解析与章节识别
 │  │  ├─ html.ts              # HTML 转内部书本
 │  │  ├─ pdf.ts               # pdf.js 渲染、目录、预览
@@ -95,7 +95,7 @@ hreader/
 └─ src-tauri/
    ├─ src/
    │  ├─ lib.rs               # Tauri 命令注册、分片文件读取、窗口事件
-   │  ├─ tts.rs               # 朗读子进程管理、事件回传、系统语音
+   │  ├─ tts.rs               # 系统语音合成、事件回传
    │  ├─ fonts.rs             # 系统字体枚举
    │  └─ main.rs              # 二进制入口
    ├─ capabilities/default.json # 窗口与插件权限（含 reader-* 窗口）
@@ -125,10 +125,12 @@ hreader/
 
 ### 朗读架构
 
-- `tts.rs` 启动 `node scripts/tts-worker.mjs` 子进程，通过 `stdin`/`stdout` 的 JSON 行通信。
-- 子进程内使用 `msedge-tts` 合成音频，逐块返回 base64，Rust 通过 Tauri 事件推送给前端。
-- 系统语音走 `tts_system_voices` / `tts_system_speak` 命令，直接使用操作系统语音。
-- 打包时 `tts-worker.mjs` 与 `node_modules/msedge-tts`、`node_modules/ws` 作为资源随应用分发（见 `tauri.conf.json` 的 `bundle.resources`）。
+- 在线语音由前端 `edgeTts.ts` 直接与语音服务建立 WebSocket 连接，接收音频数据后转为可播放的本地资源，全程不启动外部进程。
+- 合成结果带本地缓存与失败重试，减少重复请求；网络异常时给出可读的提示，并可由系统语音兜底。
+- 系统语音走 `tts_system_voices` / `tts_system_speak` 命令，直接使用操作系统语音，离线可用。
+- 在线语音依赖外部服务，其可用性、音色与响应速度不受本项目控制，可能随服务方调整而变化。
+
+> 关于在线语音：本项目使用的是 Microsoft Edge 提供的语音合成能力。该能力主要面向其浏览器功能，未作为独立的公开接口对外承诺，因此**不保证长期可用**。如遇合成失败，可切换为系统语音继续朗读。
 
 ### 系统字体
 
@@ -161,7 +163,7 @@ hreader/
 
 - VS Code + [Vue - Official](https://marketplace.visualstudio.com/items?itemName=Vue.volar) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)。
 - 修改 `src-tauri/capabilities/default.json` 时注意 `windows` 字段需包含 `reader-*`，否则阅读窗口会缺少窗口控制权限。
-- 修改朗读引擎时同时更新 `tauri.conf.json` 的资源清单，否则打包后找不到脚本。
+- 修改朗读引擎时注意 `src/core/edgeTts.ts` 中的连接参数与前端播放链路保持一致。
 - 涉及 PDF 的改动请确认 `scripts/sync-pdfjs.mjs` 仍然把资源复制到 `public/pdfjs`。
 
 ## 联系方式
