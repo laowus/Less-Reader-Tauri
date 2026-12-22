@@ -725,6 +725,7 @@ export function useTts() {
     speakFromBlock,
     resumeSpeak,
     speakFromPageStart,
+    clearReminder,
     setTtsVoice,
     setTtsRate,
     loadSystemVoices,
