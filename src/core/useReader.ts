@@ -1119,6 +1119,8 @@ export interface SentenceChunk {
   block: Element;
   sentIndex: number;
   text: string;
+  /** 该句为跨页句时，text 是否为「本页可见片段」（裁剪掉了上一页的部分）。 */
+  clip?: boolean;
 }
 
 export interface PageBlock {
@@ -1422,23 +1424,40 @@ export function pageSentenceChunks(): SentenceChunk[] {
   return chunks;
 }
 
+/**
+ * 取「当前页」的第一句，作为朗读的起始位置。
+ * - 返回值 SentenceChunk 含所在文本块 block、句序号 sentIndex、句子文本 text；
+ * - 找不到任何页内文本块时返回 null；
+ * - 供阅读器朗读（useTts 的 startSpeak / speakFromLocation / 翻页续读）调用。
+ * - 若第一句是从上一页折页过来的跨页句，只返回「本页可见的那部分文本」
+ *   （clip=true），做到所见即所读，不翻页、不读屏幕外的内容。
+ */
 export function pageStartChunk(): SentenceChunk | null {
+  // 收集正文里的全部文本块（按文档顺序排列），是后续筛查的候选池。
   const blocks = collectBlocks();
   if (!blocks.length) return null;
   const r = getRendererView();
+  // 页框：由渲染器当前的起始位置、单页尺寸、总页数推导，决定「哪片区域算当前页」。
   let frame = pageFrame();
+  // scrolled 表示分页器是否处于滚动模式，仅用于日志定位。
   const scrolled = r?.scrolled ?? false;
+  // 统计页框内可见的块数量，用于判断页框估算是否可靠。
   const inF = blocks.filter((b) => {
     const rr = b.getBoundingClientRect();
     return rr.width > 0 && rr.height > 0 && frame.inPage(rr);
   }).length;
+  // 页框内一个块都没有，说明分页器状态异常（如未就绪/尺寸为 0），退化为用可视区域作为页框。
   if (!inF) frame = viewportFrame();
+  // useAxis 把块的位置映射到「阅读方向上的先后」，用于挑选最靠前的块。
   const useAxis = frame.axis;
   let candidate: { block: Element; score: number } | null = null;
   for (const block of blocks) {
     const rr = block.getBoundingClientRect();
+    // 跳过没有实际尺寸的块（隐藏或空块）。
     if (rr.width <= 0 || rr.height <= 0) continue;
+    // 跳过不在当前页框内的块。
     if (!frame.inPage(rr)) continue;
+    // score 越小表示越靠前，保留最小者，即页首的 block。
     const score = useAxis(rr).a;
     if (!candidate || score < candidate.score) candidate = { block, score };
   }
@@ -1448,24 +1467,104 @@ export function pageStartChunk(): SentenceChunk | null {
     inFrame: inF,
     score: candidate ? Math.round(candidate.score) : null,
   });
+  // 页框内没有任何块，无法定位朗读起点。
   if (!candidate) return null;
+  // 取该页首块的全部文本并规整空白，再拆分为句子。
   const text = (candidate.block.textContent ?? "").replace(/\s+/g, " ").trim();
   const sentences = splitSentences(text);
+  // 拆不出句子（如纯图片块），返回空文本的起始位置，交由上层处理。
   if (!sentences.length)
     return { block: candidate.block, sentIndex: 0, text: "" };
+  // 逐句定位，找出「第一个真正落在页内」的句子：因为一个块可能横跨两页，
+  // 其开头几句可能已被翻到上一页，必须用逐句矩形判断才能找到当前页可见的第一句。
   for (let i = 0; i < sentences.length; i += 1) {
     const range = locateSentence(candidate.block, sentences[i]);
     const rects = range
       ? Array.from(range.getClientRects()).filter((rr) => rr.width > 0)
       : [];
     if (rects.length) {
-      if (rects.some(frame.inPage))
+      const anyIn = rects.some(frame.inPage);
+      const startsIn = sentenceStartsIn(frame, rects);
+      // 句首不在本页、但有一部分在本页：说明这句是跨页句，
+      // 从本页可见的那部分开始读，避免读到屏幕外的前半句。
+      if (anyIn && !startsIn && range) {
+        const visible = visibleTextOf(range, frame);
+        if (visible) {
+          console.debug("[tts] clip", {
+            sentIndex: i,
+            full: sentences[i].length,
+            visible: visible.length,
+          });
+          return {
+            block: candidate.block,
+            sentIndex: i,
+            text: visible,
+            clip: true,
+          };
+        }
+      }
+      // 句首落在本页，说明这句从本页开始，直接作为起点。
+      if (startsIn)
         return { block: candidate.block, sentIndex: i, text: sentences[i] };
     } else {
+      // 定位失败（如跨节点文本无法精确映射）时，退化取该句作为起点。
       return { block: candidate.block, sentIndex: i, text: sentences[i] };
     }
   }
+  // 整块都判定在页外时兜底：仍从该块首句开始，避免朗读无起点。
   return { block: candidate.block, sentIndex: 0, text: sentences[0] };
+}
+
+/**
+ * 判断某一句的「句首」是否落在当前页内。
+ * - 多个矩形说明这句被折行/折页，取阅读方向上最靠前的那个矩形作为句首；
+ * - 用该矩形与页框相交来判断「这句从本页开始」，而非「这句有任何一部分在本页」。
+ */
+function sentenceStartsIn(
+  frame: PageFrame,
+  rects: DOMRect[],
+): boolean {
+  const head = rects.reduce((best, rr) =>
+    frame.axis(rr).a <= frame.axis(best).a ? rr : best,
+  );
+  return frame.inPage(head);
+}
+
+/**
+ * 求「跨页句」在当前页可见的那部分文本（A 方案：所见即所读）。
+ * - 输入该句的 Range，逐字符测量其矩形，找到第一个落在本页内的字符；
+ * - 从该字符开始截取到句尾，即屏幕上看得到的那一段；
+ * - 测不出时返回空串，交由上层回退为整句。
+ */
+function visibleTextOf(range: Range, frame: PageFrame): string {
+  const sentence = range.toString();
+  if (!sentence) return "";
+  // 该句可能横跨多个文本节点，因此逐字符推进时始终用「整句起点」的容器/偏移，
+  // 通过 setEnd 收缩到句首起算的第 i 个字符，再取该字符的矩形做页内判定。
+  const startNode = range.startContainer;
+  const startOffset = range.startOffset;
+  let start = -1;
+  const probe = range.cloneRange();
+  for (let i = 0; i < sentence.length; i += 1) {
+    try {
+      probe.setStart(startNode, startOffset + i);
+      probe.setEnd(startNode, startOffset + i + 1);
+    } catch {
+      // 偏移越过当前文本节点时（跨节点句子），退回用整句 Range 的行矩形判断。
+      break;
+    }
+    const r = probe.getClientRects()[0] ?? probe.getBoundingClientRect();
+    if (!r || (r.width <= 0 && r.height <= 0)) continue;
+    if (frame.inPage(r as DOMRect)) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return "";
+  const clipped = sentence.slice(start).trim();
+  // 裁剪结果过短（只剩标点）时视为无效，交给上层回退。
+  if (!clipped || clipped.length < 2) return "";
+  return clipped;
 }
 
 export function collectPageText(): string[] {
@@ -1498,11 +1597,55 @@ export function chunksFrom(
   return out;
 }
 
-function sentenceOf(block: Element, sentIndex: number): string | null {
+export function sentenceOf(block: Element, sentIndex: number): string | null {
   const text = (block.textContent ?? "").replace(/\s+/g, " ").trim();
   if (!text) return null;
   const sentences = splitSentences(text);
   return sentences[sentIndex] ?? null;
+}
+
+/**
+ * 某块（段落）的最后一句索引；块无内容时返回 -1。
+ * 用于「上一句」越过段首时定位到上一段的末句。
+ */
+export function lastSentenceIndexOf(block: Element): number {
+  const text = (block.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return -1;
+  return splitSentences(text).length - 1;
+}
+
+export interface ChapterSentenceStats {
+  /** 本章总句数（当前渲染章节的全部块）。 */
+  total: number;
+  /** 位于「指定块 + 指定句」之前（不含该句）的句数，用作本章内已读起点。 */
+  before: number;
+}
+
+/**
+ * 统计当前章节（即 block 所在的那份渲染文档）的句级位置：
+ * 遍历该章所有块并按句切分累加，得到「章内总句数」与「目标句之前的句数」。
+ * 用于朗读进度显示成「已读 X / 本章共 N 句」，分母稳定且有意义。
+ */
+export function chapterSentenceStats(
+  block: Element | null,
+  sentIndex: number,
+): ChapterSentenceStats {
+  if (!block || !block.isConnected) return { total: 0, before: 0 };
+  const doc = block.ownerDocument;
+  const blocks = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR)).filter(
+    (b) => (b.textContent ?? "").replace(/\s+/g, " ").trim(),
+  );
+  const target = blocks.indexOf(block);
+  let total = 0;
+  let before = 0;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const text = (blocks[i].textContent ?? "").replace(/\s+/g, " ").trim();
+    const count = splitSentences(text).length;
+    total += count;
+    if (i < target) before += count;
+    else if (i === target) before += Math.max(0, Math.min(sentIndex, count));
+  }
+  return { total, before };
 }
 
 export function clearHighlight() {

@@ -1173,21 +1173,17 @@ onBeforeUnmount(() => {
 .page-indicator {
   position: absolute;
   right: 50px;
-  bottom: 15px;
+  bottom: 12px;
   z-index: 20;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--ui-pill, rgba(251, 250, 246, 0.85));
-  font-size: 12px;
-  color: var(--ui-fg, #333);
-  letter-spacing: 0.02em;
+  font-size: 11px;
+  color: var(--ui-fg-muted, #6f6f6f);
+  letter-spacing: 0.01em;
   font-variant-numeric: tabular-nums;
   user-select: none;
   pointer-events: none;
   opacity: 1;
   transition:
     opacity 0.2s ease,
-    background 0.2s ease,
     color 0.2s ease;
 }
 .page-indicator.hidden {
