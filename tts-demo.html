@@ -1,0 +1,662 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Less Reader · 朗读原理动画演示</title>
+    <style>
+      :root {
+        --bg: #0f1115;
+        --panel: #171a21;
+        --panel-2: #1e222b;
+        --fg: #d8dee9;
+        --fg-dim: #8b93a3;
+        --line: #2b3140;
+        --accent: #4ea1ff;
+        --accent-2: #ffb84d;
+        --hl: #3d6a9e;
+        --sent: #26405c;
+        --ok: #4ecb8f;
+        --paper: #242932;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+        font-size: 15px;
+      }
+      .wrap {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 20px 24px 40px;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 0 18px;
+      }
+      header h1 {
+        font-size: 20px;
+        margin: 0;
+        font-weight: 600;
+        letter-spacing: 0.5px;
+      }
+      header h1 span {
+        color: var(--accent);
+      }
+      .counter {
+        color: var(--fg-dim);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .stage {
+        display: grid;
+        grid-template-columns: 1.25fr 1fr;
+        gap: 18px;
+        align-items: start;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 16px;
+      }
+      .card h2 {
+        font-size: 13px;
+        color: var(--fg-dim);
+        font-weight: 500;
+        margin: 0 0 12px;
+        letter-spacing: 0.5px;
+      }
+
+      /* 左：阅读器 / 章节 / 页框 */
+      .paper {
+        background: var(--paper);
+        border-radius: 10px;
+        padding: 14px;
+        position: relative;
+        min-height: 430px;
+      }
+      .page-frame {
+        position: absolute;
+        border: 2px dashed var(--accent);
+        border-radius: 6px;
+        background: rgba(78, 161, 255, 0.07);
+        transition: all 0.45s ease;
+        pointer-events: none;
+        opacity: 0;
+      }
+      .page-frame.on {
+        opacity: 1;
+      }
+      .page-frame-label {
+        position: absolute;
+        top: -11px;
+        left: 8px;
+        background: var(--accent);
+        color: #08111d;
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 4px;
+        font-weight: 600;
+      }
+      .blocks {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .blk {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 7px 9px;
+        line-height: 1.7;
+        background: var(--panel-2);
+        transition: all 0.3s ease;
+        font-size: 13px;
+        position: relative;
+      }
+      .blk .tag {
+        position: absolute;
+        right: 6px;
+        bottom: 3px;
+        font-size: 9px;
+        color: var(--fg-dim);
+        opacity: 0.7;
+      }
+      .blk.in-page {
+        border-color: rgba(78, 161, 255, 0.55);
+      }
+      .blk.candidate {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 2px rgba(78, 161, 255, 0.25);
+      }
+      .blk.out-page {
+        opacity: 0.28;
+        filter: grayscale(0.4);
+      }
+      .sent {
+        border-radius: 3px;
+        padding: 0 1px;
+        transition: all 0.25s ease;
+      }
+      .sent.first {
+        background: rgba(255, 184, 77, 0.35);
+        color: #ffe1b0;
+      }
+      .sent.current {
+        background: var(--hl);
+        color: #eaf3ff;
+      }
+      .sent.done {
+        opacity: 0.45;
+      }
+
+      /* 右上：队列 */
+      .queue {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .queue-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        color: var(--fg-dim);
+      }
+      .progress {
+        font-variant-numeric: tabular-nums;
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-height: 96px;
+        align-content: flex-start;
+      }
+      .chip {
+        font-size: 11px;
+        padding: 4px 7px;
+        border-radius: 6px;
+        border: 1px solid var(--line);
+        background: var(--panel-2);
+        color: var(--fg-dim);
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        transition: all 0.25s ease;
+      }
+      .chip.active {
+        border-color: var(--accent-2);
+        color: #ffe1b0;
+        background: rgba(255, 184, 77, 0.13);
+        transform: scale(1.04);
+      }
+      .chip.done {
+        opacity: 0.35;
+        text-decoration: line-through;
+      }
+
+      /* 右下：步骤说明 + 调用栈 */
+      .steps {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 4px;
+      }
+      .step {
+        border-left: 3px solid var(--line);
+        padding: 7px 10px;
+        border-radius: 0 6px 6px 0;
+        background: var(--panel-2);
+        transition: all 0.3s ease;
+      }
+      .step.on {
+        border-left-color: var(--accent);
+        background: rgba(78, 161, 255, 0.1);
+      }
+      .step.done {
+        opacity: 0.5;
+      }
+      .step .t {
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 2px;
+      }
+      .step .t code {
+        color: var(--accent);
+        font-family: Consolas, monospace;
+        font-size: 12px;
+      }
+      .step .d {
+        font-size: 12px;
+        color: var(--fg-dim);
+        line-height: 1.55;
+      }
+
+      /* 底部控制条 */
+      .bar {
+        position: sticky;
+        bottom: 0;
+        margin-top: 18px;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        background: rgba(15, 17, 21, 0.9);
+        backdrop-filter: blur(6px);
+        border-top: 1px solid var(--line);
+        padding: 12px 0;
+      }
+      button {
+        background: var(--panel-2);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 13px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+      button:hover {
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button.primary {
+        background: var(--accent);
+        color: #08111d;
+        border-color: var(--accent);
+        font-weight: 600;
+      }
+      .narration {
+        flex: 1;
+        min-width: 260px;
+        font-size: 13px;
+        color: var(--fg-dim);
+        line-height: 1.55;
+        border-left: 3px solid var(--accent-2);
+        padding-left: 10px;
+      }
+      .narration b {
+        color: var(--fg);
+      }
+      @media (max-width: 860px) {
+        .stage {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>Less Reader · <span>朗读原理</span>动画演示</h1>
+        <div class="counter" id="counter">步骤 0 / 0</div>
+      </header>
+
+      <div class="stage">
+        <!-- 左：书页 -->
+        <div class="card">
+          <h2>章节（一个 HTML = 一个 section）内的「块 block」与当前「页框 frame」</h2>
+          <div class="paper" id="paper">
+            <div class="page-frame" id="frame"><span class="page-frame-label">当前页 frame</span></div>
+            <div class="blocks" id="blocks"></div>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 18px">
+          <!-- 右上：句子队列 -->
+          <div class="card">
+            <h2>句子队列 queue（朗读单位 = 句子，不是块）</h2>
+            <div class="queue">
+              <div class="queue-head">
+                <span>进度 progress</span>
+                <span class="progress" id="progress">0/0</span>
+              </div>
+              <div class="chips" id="chips"></div>
+            </div>
+          </div>
+
+          <!-- 右下：步骤 -->
+          <div class="card">
+            <h2>发生了什么</h2>
+            <div class="steps" id="steps"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bar">
+        <button id="play" class="primary">▶ 自动播放</button>
+        <button id="prev">← 上一步</button>
+        <button id="next">下一步 →</button>
+        <button id="reset">重置</button>
+        <div class="narration" id="narration"></div>
+      </div>
+    </div>
+
+    <script>
+      /* 演示数据：一个 chapter 内的若干块，每块含若干句子 */
+      const CHAPTER = [
+        { text: '他推开门，风灌了进来。', page: 0 },
+        { text: '外面下着雨。街上一个人也没有。远处传来钟声。', page: 0 },
+        { text: '他站了很久。雨水顺着屋檐落下，滴答滴答，像在数着时间。', page: 0 },
+        { text: '终于，他转身回屋。', page: 1 },
+        { text: '桌上的灯还亮着。信摊开着，墨迹已干。', page: 1 },
+      ]
+
+      const SENT_SPLIT = /[^。！？…!?；;\n]+[。！？…!?；;\n]+[”’」』）)》】"'\)\]]*|[^。！？…!?；;\n]+/g
+
+      function splitSentences(text) {
+        return (text.match(SENT_SPLIT) || []).map((s) => s.trim()).filter(Boolean)
+      }
+
+      const blocksData = CHAPTER.map((b, bi) => ({
+        block: bi,
+        page: b.page,
+        text: b.text,
+        sentences: splitSentences(b.text),
+      }))
+
+      /* 页 0 内的全部句子，按文档顺序 → 这就是 pageStartChunk + chunksFrom 会产出的候选 */
+      const pageZeroSentences = []
+      blocksData.forEach((bd) => {
+        bd.sentences.forEach((s, si) => {
+          if (bd.page === 0) pageZeroSentences.push({ block: bd.block, sentIndex: si, text: s })
+        })
+      })
+
+      const steps = []
+      const firstSentence = pageZeroSentences[0]
+
+      steps.push({
+        title: '① 一章 = 一个 HTML（section）',
+        code: 'collectBlocks()',
+        desc: '章节 HTML 的 body 里有一串块（p / li / div…）。collectBlocks() 取到的是当前 section 的全部块。',
+        narration: '一本书由多个 HTML 组成，每个 HTML 通常是一章（section）。这一章里的每一段文字，就是一个「块」。',
+        run() {
+          resetHighlights()
+        },
+        render() {
+          showAllBlocks()
+          highlightPage(0, false)
+        },
+      })
+
+      steps.push({
+        title: '② 建立「页框 frame」',
+        code: 'pageFrame() / frame.inPage(rect)',
+        desc: '用 epub 渲染器的 start / size 算出当前页的几何范围，再用区间相交判断每个块是否在页内。',
+        narration: '页不是「第几页包含哪些块」这种语义信息，而是用坐标算出来的一个窗口：start ~ start+size。落在窗口内的块才算「当前页」。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+        },
+      })
+
+      steps.push({
+        title: '③ 选页内最靠前的块',
+        code: 'useAxis(rr).a 最小者 → candidate',
+        desc: '在页框内遍历块，取「阅读方向投影坐标」最小的块作为页首块 candidate。',
+        narration: '页框内有好几个块，但朗读要从最上面开始。代码用 axis 把位置投影成「先后顺序」，取最小的那个块。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+          markCandidate(blocksData[0].block)
+        },
+      })
+
+      steps.push({
+        title: '④ 块内逐句判断，找到页内第一句',
+        code: 'locateSentence + getClientRects → some(inPage)',
+        desc: '块的第一句不一定在本页可见（可能被上一页截断），必须逐句生成 Range 用矩形相交判断。',
+        narration: '跨页的块，开头几句可能在上一页。所以还要把候选块拆成句子，逐句判断哪句第一个真正落在本页。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+          markCandidate(blocksData[0].block)
+          markSentence(blocksData[0].block, firstSentence.sentIndex, 'first')
+          renderQueue(pageZeroSentences, -1, 0)
+        },
+      })
+
+      steps.push({
+        title: '⑤ 队列预取：chunksFrom 收集 24 句',
+        code: 'chunksFrom(block, sentIndex, limit = 24)',
+        desc: '从起点句开始，跨块、跨页连续收集最多 24 句装进 queue。total 就是 24 或本章剩余句数。',
+        narration: '找到起点后，把从这一句开始往后最多 24 句一次性装进队列。这就是界面上的 1/24 里那个 24。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+          markCandidate(blocksData[0].block)
+          markSentence(blocksData[0].block, firstSentence.sentIndex, 'first')
+          renderQueue(pageZeroSentences, -1, 1)
+        },
+      })
+
+      steps.push({
+        title: '⑥ 取一句 → 高亮 + 跟随 → 合成 → 播放',
+        code: 'queue.shift() → markChunk → fetchEdgeSpeechCached → audio.play()',
+        desc: '每次只处理一句：先高亮并自动滚动跟随，再单独发一次 TTS 请求合成这句音频，然后播放。',
+        narration: '朗读的最小单位是「句子」。每次从队列取一句，单独合成一段音频播放——不是一次合成整段。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+          markCandidate(blocksData[0].block)
+          markSentence(blocksData[0].block, firstSentence.sentIndex, 'current')
+          renderQueue(pageZeroSentences, 0, 1)
+        },
+      })
+
+      steps.push({
+        title: '⑦ 音频 ended → 自动下一句',
+        code: "audio.addEventListener('ended', () => requestNext())",
+        desc: '一句播完触发 ended，requestNext 再从队列取下一句，形成「播完→下一句」的串行循环。',
+        narration: '听到的连贯朗读，其实是「播一句、等它播完、再播下一句」的串行循环，靠音频的 ended 事件驱动。',
+        render() {
+          showAllBlocks()
+          highlightPage(0, true)
+          markCandidate(blocksData[0].block)
+          markSentence(blocksData[1].block, 0, 'current')
+          markSentence(blocksData[0].block, firstSentence.sentIndex, 'done')
+          renderQueue(pageZeroSentences, 1, 2)
+        },
+      })
+
+      steps.push({
+        title: '⑧ 队列耗尽 → turnPage 自动翻页续读',
+        code: 'refillFromPage() / turnPage(true, true)',
+        desc: '队列空了先尝试从下一句继续预取；本章读尽则 programmatic 翻页，到新页继续 pageStartChunk。',
+        narration: '队列读空了，就先往后补；本章块都读完了，就自动翻一页（程序翻页，不会当成你手动翻页而暂停）。',
+        render() {
+          showAllBlocks()
+          highlightPage(1, true)
+          renderQueue(pageZeroSentences, pageZeroSentences.length, pageZeroSentences.length)
+        },
+      })
+
+      /* ---------- 渲染 ---------- */
+      const elBlocks = document.getElementById('blocks')
+      const elFrame = document.getElementById('frame')
+      const elChips = document.getElementById('chips')
+      const elProgress = document.getElementById('progress')
+      const elSteps = document.getElementById('steps')
+      const elNarration = document.getElementById('narration')
+      const elCounter = document.getElementById('counter')
+
+      let blkEls = []
+      let sentEls = []
+
+      function buildBlocks() {
+        elBlocks.innerHTML = ''
+        blkEls = []
+        sentEls = []
+        blocksData.forEach((bd, bi) => {
+          const div = document.createElement('div')
+          div.className = 'blk'
+          const spanRow = []
+          bd.sentences.forEach((s, si) => {
+            const sp = document.createElement('span')
+            sp.className = 'sent'
+            sp.textContent = s
+            div.appendChild(sp)
+            spanRow.push(sp)
+          })
+          const tag = document.createElement('span')
+          tag.className = 'tag'
+          tag.textContent = 'block ' + bi + ' · page ' + bd.page
+          div.appendChild(tag)
+          elBlocks.appendChild(div)
+          blkEls.push(div)
+          sentEls.push(spanRow)
+        })
+      }
+
+      function showAllBlocks() {
+        blkEls.forEach((el) => {
+          el.className = 'blk'
+        })
+      }
+
+      function highlightPage(page, withFrame) {
+        blkEls.forEach((el, i) => {
+          el.classList.toggle('in-page', blocksData[i].page === page)
+          el.classList.toggle('out-page', blocksData[i].page !== page)
+        })
+        if (withFrame) {
+          const firstIdx = blocksData.findIndex((b) => b.page === page)
+          let lastIdx = firstIdx
+          blocksData.forEach((b, i) => {
+            if (b.page === page) lastIdx = i
+          })
+          const top = blkEls[firstIdx].offsetTop - 5
+          const bottomEl = blkEls[lastIdx]
+          const height = bottomEl.offsetTop + bottomEl.offsetHeight - top + 5
+          elFrame.style.top = top + 'px'
+          elFrame.style.left = '9px'
+          elFrame.style.width = 'calc(100% - 18px)'
+          elFrame.style.height = height + 'px'
+          elFrame.classList.add('on')
+        } else {
+          elFrame.classList.remove('on')
+        }
+      }
+
+      function markCandidate(bi) {
+        if (blkEls[bi]) blkEls[bi].classList.add('candidate')
+      }
+
+      function markSentence(bi, si, kind) {
+        const el = sentEls[bi] && sentEls[bi][si]
+        if (!el) return
+        el.classList.remove('first', 'current', 'done')
+        if (kind) el.classList.add(kind)
+      }
+
+      function resetHighlights() {
+        elFrame.classList.remove('on')
+        sentEls.forEach((row) => row.forEach((sp) => sp.classList.remove('first', 'current', 'done')))
+      }
+
+      function renderQueue(items, activeIndex, doneCount) {
+        elChips.innerHTML = ''
+        items.forEach((it, i) => {
+          const chip = document.createElement('div')
+          chip.className = 'chip'
+          chip.textContent = it.text
+          chip.title = 'block ' + it.block + ' · sent ' + it.sentIndex
+          if (i < doneCount) chip.classList.add('done')
+          if (i === activeIndex) chip.classList.add('active')
+          elChips.appendChild(chip)
+        })
+        elProgress.textContent = Math.max(0, doneCount) + '/' + items.length
+      }
+
+      function renderSteps(active) {
+        elSteps.innerHTML = ''
+        steps.forEach((s, i) => {
+          const d = document.createElement('div')
+          d.className = 'step' + (i === active ? ' on' : i > active ? '' : ' done')
+          d.innerHTML = `<div class="t">${s.title} <code>${s.code}</code></div><div class="d">${s.desc}</div>`
+          elSteps.appendChild(d)
+        })
+      }
+
+      /* ---------- 播放控制 ---------- */
+      let current = -1
+      let timer = null
+
+      function go(index) {
+        if (index < 0) index = 0
+        if (index >= steps.length) index = steps.length - 1
+        current = index
+        const step = steps[index]
+        elNarration.innerHTML = '<b>旁白：</b>' + step.narration
+        elCounter.textContent = '步骤 ' + (index + 1) + ' / ' + steps.length
+        renderSteps(index)
+        resetHighlights()
+        if (step.run) step.run()
+        if (step.render) step.render()
+        if (!step.render) {
+          elChips.innerHTML = ''
+          elProgress.textContent = '0/0'
+        }
+      }
+
+      function next() {
+        if (current + 1 >= steps.length) return stopAuto()
+        go(current + 1)
+      }
+
+      function startAuto() {
+        stopAuto()
+        if (current >= steps.length - 1) go(0)
+        else go(current + 1)
+        timer = setInterval(() => {
+          if (current >= steps.length - 1) {
+            stopAuto()
+            return
+          }
+          go(current + 1)
+        }, 2600)
+        document.getElementById('play').textContent = '⏸ 暂停'
+      }
+
+      function stopAuto() {
+        if (timer) clearInterval(timer)
+        timer = null
+        document.getElementById('play').textContent = '▶ 自动播放'
+      }
+
+      document.getElementById('play').addEventListener('click', () => {
+        if (timer) stopAuto()
+        else startAuto()
+      })
+      document.getElementById('next').addEventListener('click', () => {
+        stopAuto()
+        next()
+      })
+      document.getElementById('prev').addEventListener('click', () => {
+        stopAuto()
+        go(current - 1)
+      })
+      document.getElementById('reset').addEventListener('click', () => {
+        stopAuto()
+        buildBlocks()
+        go(0)
+      })
+
+      buildBlocks()
+      go(0)
+      window.addEventListener('resize', () => go(current))
+    </script>
+  </body>
+</html>

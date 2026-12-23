@@ -17,7 +17,10 @@ import {
   onPageChange,
   pageStartChunk,
   chunksFrom,
-  docOrderBlocks,
+  lastSentenceIndexOf,
+  sentenceOf,
+  chapterSentenceStats,
+  currentSectionIndex,
   totalPages,
   turnPage,
   type BlockLocation,
@@ -110,7 +113,7 @@ export const ttsRate = ref(localStorage.getItem("hreader:tts-rate") || "+0%");
 export const ttsSpeaking = ref(false);
 export const ttsError = ref("");
 export const ttsCurrentText = ref("");
-export const ttsProgress = ref({ done: 0, total: 0 });
+export const ttsProgress = ref({ done: 0, total: 0, section: -1 });
 export const ttsPlaying = ref(false);
 export const ttsReminder = ref<BlockLocation | null>(null);
 export const ttsReminderText = ref("");
@@ -202,6 +205,9 @@ let runGen = 0;
 let recallTimer: ReturnType<typeof setTimeout> | null = null;
 let activeId: string | null = null;
 let pendingAudio: { id: string; url: string } | null = null;
+// 预合成槽：当前句播放期间，后台先合成下一句，播完后可直接接续，消除句间停顿。
+let prefetch: { chunk: Chunk; url: string; id: string } | null = null;
+let prefetching = false;
 let unlisten: UnlistenFn | null = null;
 let wantMore = true;
 let speakingBlock: Element | null = null;
@@ -224,7 +230,17 @@ function ensureAudio() {
   audio = new Audio();
   audio.addEventListener("ended", () => {
     ttsPlaying.value = false;
-    releasePending();
+    const gen = runGen;
+    // 只释放「正在播」的那份音频地址，不能清空预取槽，
+    // 否则下一页已准备好的下一句会被误删，句间衔接失效。
+    if (pendingAudio) {
+      URL.revokeObjectURL(pendingAudio.url);
+      pendingAudio = null;
+    }
+    activeId = null;
+    // 若有已预合成的下一句，直接接续播放，实现句间零等待；
+    // 否则退回原串行流程（会等待一次合成）。
+    if (playPrefetched(gen)) return;
     playNext();
   });
   audio.addEventListener("error", () => {
@@ -245,6 +261,12 @@ function releasePending() {
     URL.revokeObjectURL(pendingAudio.url);
     pendingAudio = null;
   }
+  // 预取音频同样需要释放，避免暂停/跳段后残留占用与错播。
+  if (prefetch) {
+    URL.revokeObjectURL(prefetch.url);
+    prefetch = null;
+  }
+  prefetching = false;
 }
 
 async function markChunk(chunk: Chunk | null, gen: number) {
@@ -294,6 +316,21 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
     console.warn("[tts] play failed", e);
     ttsError.value = friendlyError(String(e));
   });
+  // 本句已开始播放，立刻预合成下一句，让句间无缝衔接。
+  void prefetchNext(runGen);
+}
+
+/**
+ * 依据当前朗读句刷新「本章进度」：done 为章内已读句数（含当前句），
+ * total 为本渲染章节的总句数；跨章时 total 与 section 一并更新。
+ */
+function syncChapterProgress(block: Element | null, sentIndex: number) {
+  const stats = chapterSentenceStats(block, sentIndex + 1);
+  if (!stats.total) return;
+  const section = currentSectionIndex();
+  ttsProgress.value.section = section;
+  ttsProgress.value.total = stats.total;
+  ttsProgress.value.done = stats.before;
 }
 
 async function refillFromPage(): Promise<boolean> {
@@ -320,7 +357,6 @@ async function refillFromPage(): Promise<boolean> {
   });
   if (first.length) {
     queue.push(...first);
-    ttsProgress.value.total += first.length;
     return true;
   }
   if (!ttsSpeaking.value || !wantMore || followPaused || atBookEnd()) return false;
@@ -336,7 +372,6 @@ async function refillFromPage(): Promise<boolean> {
     const second = takeFresh();
     if (second.length) {
       queue.push(...second);
-      ttsProgress.value.total += second.length;
       return true;
     }
     const starter = pageStartChunk();
@@ -346,7 +381,6 @@ async function refillFromPage(): Promise<boolean> {
     speakingBlock = starter.block;
     speakingSentIndex = starter.sentIndex;
     queue.push(...fresh);
-    ttsProgress.value.total += fresh.length;
     return true;
   } finally {
     releaseHold();
@@ -355,8 +389,102 @@ async function refillFromPage(): Promise<boolean> {
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 选出当前实际使用的语音配置（系统语音不可用时回退到在线语音）。
+ */
+function resolveVoice() {
+  const voiceOpt = findVoice(ttsVoice.value);
+  const edgeVoice = voiceOpt?.system
+    ? findVoice(pickFallbackVoice(voiceOpt.lang))
+    : voiceOpt;
+  return { voiceOpt, edgeVoice };
+}
+
+/**
+ * 预合成下一句：当前句还在播放时，后台先向 TTS 服务请求下一句音频。
+ * - 只读取队首但不出队，避免与正式播放流程争抢顺序；
+ * - 结果存入 prefetch，播完当前句即可零等待接续；
+ * - 任一环节的世代号变化（暂停/跳段/停止）都会使本次结果作废。
+ */
+async function prefetchNext(gen: number) {
+  if (prefetch || prefetching) return;
+  if (!ttsSpeaking.value || !wantMore) return;
+  if (!queue.length) {
+    if (!(await refillFromPage())) return;
+    if (gen !== runGen || !queue.length) return;
+  }
+  const chunk = queue[0];
+  prefetching = true;
+  try {
+    const { voiceOpt, edgeVoice } = resolveVoice();
+    if (voiceOpt?.system && !systemFailed) {
+      try {
+        const b64 = await invoke<string>("tts_system_speak", {
+          text: chunk.text,
+          id: voiceOpt.sysId,
+          rate: ttsRate.value,
+        });
+        if (gen !== runGen) return;
+        prefetch = { chunk, url: base64ToUrl(b64), id: `tts-${++seq}` };
+        return;
+      } catch (e) {
+        console.warn("[tts] system prefetch failed", e);
+        systemFailed = true;
+      }
+    }
+    const payload = await fetchEdgeSpeechCached({
+      lang: edgeVoice?.lang || "zh-CN",
+      text: chunk.text,
+      voice: edgeVoice?.short || ttsVoice.value,
+      rate: normalizeRate(ttsRate.value),
+    });
+    if (gen !== runGen) return;
+    prefetch = {
+      chunk,
+      url: base64ToUrl(audioToBase64(payload.audio)),
+      id: `tts-${++seq}`,
+    };
+    console.debug("[tts] prefetched", { text: chunk.text.slice(0, 16) });
+  } catch (e) {
+    console.warn("[tts] prefetch failed", e);
+  } finally {
+    prefetching = false;
+  }
+}
+
+/**
+ * 播放已预取好的下一句：出队、推进进度、高亮（不阻塞），并继续预取再下一句。
+ */
+function playPrefetched(gen: number) {
+  if (!prefetch) return false;
+  const { chunk, url, id } = prefetch;
+  prefetch = null;
+  // 队首应与预取的块一致；若已变化（如队列被替换），丢弃预取结果。
+  if (!queue.length || queue[0].block !== chunk.block || queue[0].sentIndex !== chunk.sentIndex) {
+    URL.revokeObjectURL(url);
+    return false;
+  }
+  queue.shift();
+  activeId = id;
+  spokenCursor.set(chunk.block, chunk.sentIndex);
+  syncChapterProgress(chunk.block, chunk.sentIndex);
+  void markChunk(chunk, gen);
+  pendingAudio = { id, url };
+  const a = ensureAudio();
+  a.src = url;
+  ttsPlaying.value = false;
+  a.play().catch((e) => {
+    console.warn("[tts] play failed", e);
+    ttsError.value = friendlyError(String(e));
+  });
+  void prefetchNext(gen);
+  return true;
+}
+
 async function requestNext() {
   if (!ttsSpeaking.value || !wantMore) return;
+  // 只阻止「已经在播」或「已有待播音频」的情况；
+  // 预取是后台任务，不能阻止主播放流程，否则预取期间会卡住朗读。
   if (pendingAudio || activeId) return;
   const gen = runGen;
   if (!queue.length) {
@@ -366,6 +494,7 @@ async function requestNext() {
     }
     if (gen !== runGen) return;
   }
+  if (prefetch && playPrefetched(gen)) return;
   while (ttsSpeaking.value && wantMore && !pendingAudio && !activeId) {
     if (gen !== runGen) return;
     const chunk = queue.shift();
@@ -377,13 +506,19 @@ async function requestNext() {
       if (gen !== runGen) return;
       continue;
     }
+    // 主流程抢到了队首句，说明正在进行的预取结果已过时，释放避免错播。
+    if (prefetch && prefetch.chunk === chunk) {
+      URL.revokeObjectURL(prefetch.url);
+      prefetch = null;
+    }
     const id = `tts-${++seq}`;
     activeId = id;
     spokenCursor.set(chunk.block, chunk.sentIndex);
-    ttsProgress.value.done += 1;
-    const voiceOpt = findVoice(ttsVoice.value);
+    syncChapterProgress(chunk.block, chunk.sentIndex);
+    const { voiceOpt, edgeVoice } = resolveVoice();
     console.debug("[tts] speak", { id, voice: ttsVoice.value, system: !!voiceOpt?.system });
-    await markChunk(chunk, gen);
+    // 高亮与自动跟随不阻塞合成链路，把滚动与请求并行，缩短句间延迟。
+    void markChunk(chunk, gen);
     if (gen !== runGen) return;
     if (voiceOpt?.system && !systemFailed) {
       try {
@@ -401,9 +536,6 @@ async function requestNext() {
       }
     }
     try {
-      const edgeVoice = voiceOpt?.system
-        ? findVoice(pickFallbackVoice(voiceOpt.lang))
-        : voiceOpt;
       const payload = await fetchEdgeSpeechCached({
         lang: edgeVoice?.lang || "zh-CN",
         text: chunk.text,
@@ -500,6 +632,8 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
   followPaused = false;
   let block: Element | null = null;
   let startSent = 0;
+  // 跨页句的「本页可见片段」：非空时作为首个待读块，取代整句。
+  let clipText: string | null = null;
   if (loc) {
     block = await goToBlock(loc);
     startSent = loc.sentIndex ?? 0;
@@ -508,6 +642,7 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
     if (first) {
       block = first.block;
       startSent = first.sentIndex;
+      if (first.clip && first.text) clipText = first.text;
     }
   }
   await delay(280);
@@ -521,9 +656,15 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
   speakingBlock = block;
   speakingSentIndex = startSent;
   spokenCursor.set(block, startSent - 1);
-  ttsProgress.value = { done: 0, total: 0 };
+  ttsProgress.value = { done: 0, total: 0, section: -1 };
   ttsError.value = "";
-  ttsCurrentText.value = text || blockText(block);
+  syncChapterProgress(block, startSent);
+  // 跨页句只读本页可见片段：将此片段作为首个待读项入队，
+  // 后续句子从该句的下一句继续，避免再合成上一页那部分内容。
+  if (clipText) {
+    queue.push({ block, sentIndex: startSent, text: clipText });
+  }
+  ttsCurrentText.value = text || clipText || blockText(block);
   wantMore = true;
   ttsSpeaking.value = true;
   if (!unlisten) {
@@ -563,25 +704,32 @@ export function pauseSpeak() {
   clearHighlight();
 }
 
+/**
+ * 「上一句 / 下一句」：在当前阅读位置的基础上按句步进，而不是换段重读。
+ * - 前进/后退越出本段时，自动跨到相邻段落的首句 / 末句；
+ * - 不写 9999 之类的魔法标记，只把已读游标对齐到目标句之前；
+ * - 作废旧世代并清空队列/预取，保证旧音频立即失效，新句从头合成。
+ */
 export async function speakFromBlock(delta: 1 | -1) {
-  const from = currentBlock();
-  const block = adjacentBlock(from, delta);
+  const block = currentBlock();
   if (!block) return;
-  const order = docOrderBlocks();
-  const fromIdx = order.indexOf(from as Element);
-  const toIdx = order.indexOf(block);
-  if (fromIdx >= 0 && toIdx >= 0) {
-    if (delta > 0) {
-      for (let i = fromIdx; i < toIdx; i += 1) spokenCursor.set(order[i], 9999);
-      queue = queue.filter((c) => (spokenCursor.get(c.block) ?? 0) < 9999);
-    } else {
-      const cur = spokenCursor.get(block) ?? -1;
-      if (cur >= 9999) spokenCursor.set(block, -1);
-      for (let i = toIdx + 1; i < order.length; i += 1) {
-        const skip = spokenCursor.get(order[i]);
-        if (skip !== undefined && skip >= 9999) spokenCursor.set(order[i], -1);
-      }
-    }
+  // 以「当前正在读的句」为基准移动指针，而非移动到相邻段落的开头。
+  const baseSent = speakingBlock === block ? speakingSentIndex : 0;
+  let targetBlock = block;
+  let targetSent = baseSent + delta;
+  const lastOfBlock = lastSentenceIndexOf(block);
+  if (targetSent > lastOfBlock) {
+    // 越过段尾：跳到下一段第 0 句。
+    const next = adjacentBlock(block, 1);
+    if (!next) return;
+    targetBlock = next;
+    targetSent = 0;
+  } else if (targetSent < 0) {
+    // 越过段首：跳到上一段的最后一句。
+    const prev = adjacentBlock(block, -1);
+    if (!prev) return;
+    targetBlock = prev;
+    targetSent = Math.max(0, lastSentenceIndexOf(prev));
   }
   clearReminder();
   followPaused = false;
@@ -597,13 +745,20 @@ export async function speakFromBlock(delta: 1 | -1) {
   queue = [];
   releasePending();
   audio?.pause();
-  await followSentence(block, 0);
-  speakingBlock = block;
-  speakingSentIndex = 0;
-  spokenCursor.set(block, -1);
-  ttsProgress.value = { done: 0, total: 0 };
+  await followSentence(targetBlock, targetSent);
+  speakingBlock = targetBlock;
+  speakingSentIndex = targetSent;
+  spokenCursor.set(targetBlock, targetSent - 1);
+  ttsProgress.value = { done: 0, total: 0, section: -1 };
   ttsError.value = "";
-  ttsCurrentText.value = blockText(block);
+  syncChapterProgress(targetBlock, targetSent);
+  // 把目标句本身作为首个待读项入队，后续由 refillFromPage 从下一句续接，
+  // 与 speakFromLocation 的初始入队方式保持一致。
+  const targetLine = sentenceOf(targetBlock, targetSent);
+  if (targetLine) {
+    queue.push({ block: targetBlock, sentIndex: targetSent, text: targetLine });
+  }
+  ttsCurrentText.value = targetLine ?? blockText(targetBlock);
   wantMore = true;
   ttsSpeaking.value = true;
   if (!unlisten) {
@@ -644,7 +799,7 @@ export function stopSpeak() {
   speakingBlock = null;
   spokenCursor = new WeakMap();
   ttsCurrentText.value = "";
-  ttsProgress.value = { done: 0, total: 0 };
+  ttsProgress.value = { done: 0, total: 0, section: -1 };
   releasePending();
   if (audio) {
     audio.pause();
