@@ -673,17 +673,7 @@ onBeforeUnmount(() => {
   <div class="app" :class="{ dark: uiDark }" :style="themeVars">
     <div class="body">
       <!-- 左侧目录侧栏（组件）：受控于 showSidebar，点击条目冒泡 navigate 给 goToHref -->
-      <ReaderSidebar
-        v-if="readerReady"
-        ref="sidebarEl"
-        :open="showSidebar"
-        :cover-url="bookInfo.coverUrl"
-        :title="bookInfo.title"
-        :author="bookInfo.author"
-        :toc-entries="tocEntries"
-        :active-toc-key="activeTocKey"
-        @navigate="goToHref"
-      />
+      <ReaderSidebar v-if="readerReady" ref="sidebarEl" :open="showSidebar" :cover-url="bookInfo.coverUrl" :title="bookInfo.title" :author="bookInfo.author" :toc-entries="tocEntries" :active-toc-key="activeTocKey" @navigate="goToHref" />
 
       <!-- 正文主区域：点击任意处触发 onReaderPointerDown，用于收起浮层/清除高亮 -->
       <main ref="viewerEl" class="viewer" :style="{ background: viewerBackground }" @pointerdown="onReaderPointerDown">
@@ -692,21 +682,7 @@ onBeforeUnmount(() => {
           {{ chapterLabel || bookInfo.title || '简书' }}
         </div>
         <!-- 顶部工具栏：进入显示、离开延迟隐藏；空白处可拖动窗口、双击最大化 -->
-        <header
-          ref="toolbarEl"
-          class="toolbar"
-          :class="{ visible: toolbarVisible }"
-          @mouseenter="
-            showToolbar(),
-            showFooter()
-          "
-          @mouseleave="
-            scheduleHideToolbar(),
-            scheduleHideFooter()
-          "
-          @mousedown="startDragging"
-          @dblclick="onToolbarDoubleClick"
-        >
+        <header ref="toolbarEl" class="toolbar" :class="{ visible: toolbarVisible }" @mouseenter="(showToolbar(), showFooter())" @mouseleave="(scheduleHideToolbar(), scheduleHideFooter())" @mousedown="startDragging" @dblclick="onToolbarDoubleClick">
           <!-- 左侧按钮组：目录 / 阅读样式 / 复制 CFI -->
           <div class="tb-left">
             <button class="tb" :class="{ active: showSidebar }" :disabled="!readerReady" :title="showSidebar ? '隐藏目录' : '显示目录'" :aria-label="showSidebar ? '隐藏目录' : '显示目录'" @click="showSidebar = !showSidebar">
@@ -731,13 +707,7 @@ onBeforeUnmount(() => {
           </div>
         </header>
         <!-- 顶部隐形热区：鼠标移入即唤出工具栏与翻页栏 -->
-        <div
-          class="top-hot-zone"
-          @mouseenter="
-            showToolbar(),
-            showFooter()
-          "
-        />
+        <div class="top-hot-zone" @mouseenter="(showToolbar(), showFooter())" />
 
         <!-- 占位提示：书籍未就绪且非加载中时显示；加载中时显示加载文案 -->
         <div v-if="!readerReady && !loading" class="placeholder">
@@ -763,13 +733,7 @@ onBeforeUnmount(() => {
               <RotateCcw :size="22" />
               <span class="tb-text">回到朗读位置</span>
             </button>
-            <button
-              v-if="!ttsSpeaking"
-              class="tts-reminder-close"
-              title="关闭提示"
-              aria-label="关闭提示"
-              @click="clearReminder"
-            >
+            <button v-if="!ttsSpeaking" class="tts-reminder-close" title="关闭提示" aria-label="关闭提示" @click="clearReminder">
               <X :size="16" />
             </button>
           </div>

@@ -1,6 +1,7 @@
 import { ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { readBookMeta } from "./reader";
+import { dropDerivedEpub } from "./derivedEpub";
 
 export interface BookItem {
   id: string;
@@ -100,6 +101,8 @@ export function reloadBooks() {
 }
 
 export function removeBook(id: string) {
+  const target = books.value.find((b) => b.id === id);
+  if (target) void dropDerivedEpub(target.path);
   books.value = persistBooks(books.value.filter((b) => b.id !== id));
 }
 
@@ -120,18 +123,31 @@ export function setBookCover(id: string, cover: string) {
 export function setBookMeta(id: string, meta: { title?: string; author?: string }) {
   const item = books.value.find((b) => b.id === id);
   if (!item) return;
-  const title = meta.title?.trim();
-  const author = meta.author?.trim();
   let changed = false;
-  if (title && item.title !== title) {
-    item.title = title;
-    changed = true;
+  if (meta.title !== undefined) {
+    const next = meta.title.trim();
+    const value = next || undefined;
+    if (item.title !== value) {
+      item.title = value;
+      changed = true;
+    }
   }
-  if (author && item.author !== author) {
-    item.author = author;
-    changed = true;
+  if (meta.author !== undefined) {
+    const next = meta.author.trim();
+    const value = next || undefined;
+    if (item.author !== value) {
+      item.author = value;
+      changed = true;
+    }
   }
   if (changed) books.value = persistBooks([...books.value]);
+}
+
+export function clearBookCover(id: string) {
+  const item = books.value.find((b) => b.id === id);
+  if (!item || !item.cover) return;
+  delete item.cover;
+  books.value = persistBooks([...books.value]);
 }
 
 export async function enrichBookMeta(item: BookItem): Promise<void> {

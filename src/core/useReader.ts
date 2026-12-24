@@ -28,6 +28,7 @@ import {
   type BookLike,
 } from "./reader";
 import { buildWindowToken } from "./windows";
+import { ensureDerivedEpub } from "./derivedEpub";
 import {
   createPdfRenderer,
   makePdfBook,
@@ -646,6 +647,7 @@ export async function openBook(
 
     view.addEventListener("relocate", onRelocate);
     const txtBook = isTxtPath(file.name) ? await makeTxtFromFile(file) : null;
+    if (txtBook) await ensureDerivedEpub(path, file);
     const htmlBook = isHtmlPath(file.name) ? await makeHtmlFromFile(file) : null;
     await view.open((txtBook ?? htmlBook ?? file) as File | Blob | string | BookLike);
 

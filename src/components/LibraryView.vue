@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, FolderOpen, Trash2, UploadCloud } from "lucide-vue-next";
+import { BookOpen, FilePenLine, FolderOpen, Info, ImagePlus, Trash2, UploadCloud, X } from "lucide-vue-next";
 import WindowControls from "./WindowControls.vue";
-import { addBooks, books, dragState, removeBook, type BookItem } from "../core/useLibrary";
+import { addBooks, books, clearBookCover, dragState, removeBook, setBookCover, setBookMeta, type BookItem } from "../core/useLibrary";
 
 const emit = defineEmits<{
   (e: "open", path: string, id: string): void;
+  (e: "edit", path: string, id: string, title: string): void;
   (e: "pick"): void;
 }>();
 
@@ -14,6 +15,57 @@ const hoverDragging = ref(false);
 const dragging = computed(() => hoverDragging.value || dragState.value.dragging);
 
 const bookCount = computed(() => books.value.length);
+
+const infoTarget = ref<BookItem | null>(null);
+const infoTitle = ref("");
+const infoAuthor = ref("");
+const coverInputRef = ref<HTMLInputElement | null>(null);
+
+function openInfo(e: Event, book: BookItem) {
+  e.stopPropagation();
+  infoTarget.value = book;
+  infoTitle.value = book.title ?? "";
+  infoAuthor.value = book.author ?? "";
+}
+
+function closeInfo() {
+  infoTarget.value = null;
+}
+
+function saveInfo() {
+  const book = infoTarget.value;
+  if (!book) return;
+  setBookMeta(book.id, { title: infoTitle.value, author: infoAuthor.value });
+  closeInfo();
+}
+
+function pickCover() {
+  coverInputRef.value?.click();
+}
+
+async function onCoverFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  const book = infoTarget.value;
+  input.value = "";
+  if (!file || !book) return;
+  const dataUrl = await readFileAsDataUrl(file);
+  if (dataUrl) setBookCover(book.id, dataUrl);
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+}
+
+function resetCover() {
+  const book = infoTarget.value;
+  if (book) clearBookCover(book.id);
+}
 
 function onDragEnter(e: DragEvent) {
   e.preventDefault();
@@ -37,6 +89,11 @@ function onDrop(e: DragEvent) {
 
 function onOpen(book: BookItem) {
   emit("open", book.path, book.id);
+}
+
+function onEdit(e: Event, book: BookItem) {
+  e.stopPropagation();
+  emit("edit", book.path, book.id, book.title || book.name);
 }
 
 async function exitApp() {
@@ -123,7 +180,27 @@ defineExpose({ addBooks });
         </div>
         <div class="book-meta">
           <span class="book-name">{{ book.title || book.name }}</span>
-          <span v-if="book.author" class="book-author">{{ book.author }}</span>
+          <div class="book-sub">
+            <span v-if="book.author" class="book-author">{{ book.author }}</span>
+            <button
+              class="book-edit"
+              title="编辑书籍信息"
+              aria-label="编辑书籍信息"
+              @click="openInfo($event, book)"
+            >
+              <Info :size="12" />
+              <span>信息</span>
+            </button>
+            <button
+              class="book-edit"
+              title="编辑并导出"
+              aria-label="编辑并导出"
+              @click="onEdit($event, book)"
+            >
+              <FilePenLine :size="12" />
+              <span>编辑</span>
+            </button>
+          </div>
           <div class="book-progress" v-if="book.progress !== undefined">
             <span class="book-progress-text">{{ percentOf(book.progress) }}</span>
           </div>
@@ -138,6 +215,63 @@ defineExpose({ addBooks });
           <Trash2 :size="14" />
         </button>
       </article>
+    </div>
+
+    <div v-if="infoTarget" class="info-mask" @click.self="closeInfo">
+      <div class="info-card" @click.stop>
+        <header class="info-head">
+          <span class="info-title">书籍信息</span>
+          <button class="info-close" title="关闭" aria-label="关闭" @click="closeInfo">
+            <X :size="16" />
+          </button>
+        </header>
+        <div class="info-body">
+          <div class="info-cover">
+            <div class="cover-preview">
+              <img v-if="infoTarget.cover" :src="infoTarget.cover" :alt="infoTarget.name" />
+              <BookOpen v-else :size="32" class="cover-ph" />
+            </div>
+            <div class="cover-actions">
+              <button class="info-btn" @click="pickCover">
+                <ImagePlus :size="13" />
+                <span>更换封面</span>
+              </button>
+              <button v-if="infoTarget.cover" class="info-btn ghost" @click="resetCover">
+                <span>恢复默认</span>
+              </button>
+            </div>
+            <input
+              ref="coverInputRef"
+              type="file"
+              accept="image/*"
+              class="cover-input"
+              @change="onCoverFile"
+            />
+          </div>
+          <div class="info-fields">
+            <label class="info-field">
+              <span>书名</span>
+              <input v-model="infoTitle" placeholder="留空则显示文件名" />
+            </label>
+            <label class="info-field">
+              <span>作者</span>
+              <input v-model="infoAuthor" placeholder="可留空" />
+            </label>
+            <div class="info-field readonly">
+              <span>文件</span>
+              <span class="info-file" :title="infoTarget.path">{{ infoTarget.name }}</span>
+            </div>
+            <div class="info-field readonly">
+              <span>格式</span>
+              <span>{{ formatTag(infoTarget.format) }}</span>
+            </div>
+          </div>
+        </div>
+        <footer class="info-foot">
+          <button class="info-btn ghost" @click="closeInfo">取消</button>
+          <button class="info-btn primary" @click="saveInfo">保存</button>
+        </footer>
+      </div>
     </div>
 
     <div v-if="dragging" class="drop-mask">
@@ -340,6 +474,8 @@ defineExpose({ addBooks });
   word-break: break-all;
 }
 .book-author {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 9.5px;
   color: #8a8f98;
   line-height: 1.3;
@@ -384,6 +520,37 @@ defineExpose({ addBooks });
 .book-remove:hover {
   background: #fde8e8;
 }
+.book-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid rgba(47, 111, 235, 0.25);
+  border-radius: 9px;
+  background: rgba(47, 111, 235, 0.08);
+  color: #2f6feb;
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.book-card:hover .book-edit,
+.book-edit:focus-visible {
+  opacity: 1;
+}
+.book-edit:hover {
+  background: #e6eefb;
+}
+.book-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-height: 18px;
+}
 .drop-mask {
   position: absolute;
   inset: 0;
@@ -394,6 +561,186 @@ defineExpose({ addBooks });
   background: rgba(47, 111, 235, 0.14);
   backdrop-filter: blur(1px);
   pointer-events: none;
+}
+.info-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 28, 45, 0.34);
+  backdrop-filter: blur(2px);
+  animation: info-fade 0.15s ease;
+}
+@keyframes info-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.info-card {
+  width: min(420px, 88vw);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 20px 52px rgba(20, 30, 55, 0.28);
+}
+.info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+}
+.info-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #2b2b2b;
+}
+.info-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #777;
+  cursor: pointer;
+}
+.info-close:hover {
+  background: #f1f3f7;
+  color: #333;
+}
+.info-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 16px;
+  padding: 14px;
+  overflow-y: auto;
+}
+.info-cover {
+  flex: 0 0 auto;
+  width: 128px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cover-preview {
+  width: 128px;
+  height: 168px;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #f2f3f6;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+.cover-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.cover-ph {
+  color: #9aa4b5;
+}
+.cover-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cover-input {
+  display: none;
+}
+.info-fields {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.info-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #666;
+}
+.info-field input {
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid #d6d2c8;
+  border-radius: 7px;
+  background: #fff;
+  font-size: 13px;
+  color: #2b2b2b;
+  outline: none;
+}
+.info-field input:focus {
+  border-color: #2f6feb;
+}
+.info-field.readonly {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.info-file {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  color: #3a3a3a;
+}
+.info-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(0, 0, 0, 0.07);
+  background: #fafbfc;
+}
+.info-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid rgba(47, 111, 235, 0.24);
+  border-radius: 7px;
+  background: rgba(47, 111, 235, 0.08);
+  color: #2f6feb;
+  font-size: 12px;
+  cursor: pointer;
+}
+.info-btn:hover {
+  background: #e6eefb;
+}
+.info-btn.ghost {
+  border-color: rgba(0, 0, 0, 0.12);
+  background: #fff;
+  color: #666;
+}
+.info-btn.ghost:hover {
+  background: #f2f4f7;
+}
+.info-btn.primary {
+  border-color: #2f6feb;
+  background: #2f6feb;
+  color: #fff;
+}
+.info-btn.primary:hover {
+  background: #2a63d4;
 }
 .drop-panel {
   display: flex;
