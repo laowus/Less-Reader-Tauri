@@ -40,6 +40,8 @@ export interface TocEntry {
   href?: string;
   depth: number;
   key: number;
+  parentKey: number;
+  hasChildren: boolean;
 }
 
 export const bookInfo = ref({ title: "", author: "", coverUrl: "" });
@@ -53,19 +55,21 @@ export const pageLabel = ref("");
 export const percentLabel = ref("");
 export const tocEntries = computed(() => {
   const out: TocEntry[] = [];
-  const walk = (items: TocItem[], depth: number) => {
+  const walk = (items: TocItem[], depth: number, parentKey: number) => {
     for (const item of items) {
       const entry: TocEntry = {
         label: (item.label ?? "").trim() || "(无标题)",
         href: item.href,
         depth,
         key: out.length,
+        parentKey,
+        hasChildren: !!(item.subitems?.length),
       };
       out.push(entry);
-      if (item.subitems?.length) walk(item.subitems, depth + 1);
+      if (item.subitems?.length) walk(item.subitems, depth + 1, entry.key);
     }
   };
-  walk(toc.value, 0);
+  walk(toc.value, 0, -1);
   return out;
 });
 export const activeTocKey = ref(-1);
@@ -1010,24 +1014,50 @@ export async function goToBlock(loc: BlockLocation): Promise<Element | null> {
 export async function goToHref(href: string) {
   if (pdfMode.value) {
     if (!pdfRenderer) return;
-    const m = /^page:(\d+)/.exec(href ?? "");
+    const m = /^page:(\d+)/.exec(href ?? '');
     if (m) await pdfRenderer.goTo(Number(m[1]) - 1);
     return;
   }
-  const book = viewRef.value?.book as unknown as
+  if (!href) return;
+  const view = viewRef.value;
+  if (!view) return;
+  const book = view.book as unknown as
     | {
-        resolveHref?: (h: string) => unknown;
+        resolveHref?: (h: string) => { index?: number } | null;
         sections?: unknown[];
-        toc?: unknown[];
       }
     | undefined;
-  console.warn("[goToHref] href=", href, "sections=", book?.sections?.length, "resolved=", book?.resolveHref?.(href));
-  try {
-    await viewRef.value?.goTo(href);
-    console.warn("[goToHref] done, renderer index =", currentSectionIndex());
-  } catch (e) {
-    console.warn("[goToHref] failed", e);
+  const resolve = book?.resolveHref;
+  const tryGo = async (target: string): Promise<boolean> => {
+    let resolved: { index?: number } | null = null;
+    try {
+      resolved = resolve ? resolve.call(book, target) : null;
+    } catch {
+      resolved = null;
+    }
+    if (!resolved || typeof resolved.index !== 'number' || resolved.index < 0) return false;
+    programmaticTurns += 1;
+    try {
+      await view.goTo(target);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setTimeout(() => {
+        programmaticTurns = Math.max(0, programmaticTurns - 1);
+      }, 500);
+    }
+  };
+  const candidates: string[] = [href];
+  const deduped = href.replace(/\/([^/]+)\/\1\//, '/$1/');
+  if (deduped !== href) candidates.push(deduped);
+  if (href.indexOf('OEBPS/OEBPS/') >= 0) candidates.push(href.replace(/OEBPS\/OEBPS\//g, 'OEBPS/'));
+  const prefixedNoDir = href.replace(/^OEBPS\//, '');
+  if (prefixedNoDir !== href) candidates.push(prefixedNoDir);
+  for (const target of candidates) {
+    if (await tryGo(target)) return;
   }
+  console.warn('[goToHref] all candidates failed:', candidates);
 }
 
 export function currentSectionIndex(): number {
