@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { TocEntry } from '../core/useReader'
 
-defineProps<{
+const props = defineProps<{
   open: boolean
   coverUrl: string
   title: string
@@ -16,7 +16,66 @@ const emit = defineEmits<{
 }>()
 
 const asideRef = ref<HTMLElement | null>(null)
+const collapsed = ref<Set<number>>(new Set())
+const parentMap = computed(() => {
+  const map = new Map<number, number>()
+  for (const e of props.tocEntries) map.set(e.key, e.parentKey)
+  return map
+})
+const isVisible = (entry: TocEntry): boolean => {
+  let p = entry.parentKey
+  while (p >= 0) {
+    if (collapsed.value.has(p)) return false
+    p = parentMap.value.get(p) ?? -1
+  }
+  return true
+}
+const toggleCollapse = (key: number) => {
+  const next = new Set(collapsed.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsed.value = next
+}
+const isCollapsed = (key: number) => collapsed.value.has(key)
+const collapsibleKeys = computed(() => props.tocEntries.filter((e) => e.hasChildren).map((e) => e.key))
+const isAllCollapsed = computed(() => {
+  const keys = collapsibleKeys.value
+  if (!keys.length) return false
+  return keys.every((k) => collapsed.value.has(k))
+})
+const expandAll = () => {
+  if (!collapsed.value.size) return
+  collapsed.value = new Set()
+}
+const collapseAll = () => {
+  const keys = collapsibleKeys.value
+  if (!keys.length) return
+  collapsed.value = new Set(keys)
+}
+const toggleAll = () => {
+  if (isAllCollapsed.value) expandAll()
+  else collapseAll()
+}
 
+watch(
+  () => props.activeTocKey,
+  (activeKey) => {
+    if (activeKey < 0) return
+    const chain: number[] = []
+    let p = parentMap.value.get(activeKey) ?? -1
+    while (p >= 0) {
+      chain.push(p)
+      p = parentMap.value.get(p) ?? -1
+    }
+    if (!chain.length) return
+    const next = new Set(collapsed.value)
+    let changed = false
+    for (const k of chain) {
+      if (next.has(k)) { next.delete(k); changed = true }
+    }
+    if (changed) collapsed.value = next
+  },
+)
 defineExpose({ el: asideRef })
 </script>
 
@@ -33,12 +92,46 @@ defineExpose({ el: asideRef })
     </header>
     <div class="sb-tools">
       <span class="sb-tools-label">目录</span>
-      <span class="sb-tools-count">{{ tocEntries.length }} 章</span>
+      <span class="sb-tools-meta">
+        <button
+          type="button"
+          class="sb-toggle-all"
+          :disabled="!collapsibleKeys.length"
+          :title="isAllCollapsed ? '展开全部' : '折叠全部'"
+          @click="toggleAll"
+        >
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+            <path :d="isAllCollapsed ? 'M8 5l-4 7 4 7M16 5l4 7-4 7' : 'M5 5l4 7-4 7M19 5l-4 7 4 7'" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+          <span class="sb-toggle-all-text">{{ isAllCollapsed ? '展开全部' : '折叠全部' }}</span>
+        </button>
+        <span class="sb-tools-count">{{ tocEntries.length }} 章</span>
+      </span>
     </div>
     <nav v-if="tocEntries.length" class="toc" aria-label="目录">
       <ul>
-        <li v-for="entry in tocEntries" :key="entry.key" class="toc-item" :class="[`d${entry.depth > 3 ? 3 : entry.depth}`, { active: entry.key === activeTocKey }]" :style="{ '--depth': entry.depth }" @click="entry.href && emit('navigate', entry.href)">
-          <span class="toc-dot" />
+        <li
+          v-for="entry in tocEntries"
+          v-show="isVisible(entry)"
+          :key="entry.key"
+          class="toc-item"
+          :class="{ active: entry.key === activeTocKey }"
+          :style="{ '--depth': entry.depth }"
+          @click="entry.href && emit('navigate', entry.href)"
+        >
+          <button
+            v-if="entry.hasChildren"
+            type="button"
+            class="toc-arrow"
+            :class="{ expanded: !isCollapsed(entry.key) }"
+            :aria-expanded="!isCollapsed(entry.key)"
+            @click.stop="toggleCollapse(entry.key)"
+          >
+            <svg viewBox="0 0 8 10" width="8" height="10" aria-hidden="true">
+              <path d="M1 1 L7 5 L1 9 Z" fill="currentColor" />
+            </svg>
+          </button>
+          <span v-else class="toc-arrow-placeholder" />
           <span class="toc-label">{{ entry.label }}</span>
         </li>
       </ul>
@@ -136,6 +229,37 @@ defineExpose({ el: asideRef })
   font-size: 11px;
   color: var(--ui-fg-muted, #b3ad9e);
 }
+.sb-tools-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.sb-toggle-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--ui-border, rgba(0,0,0,0.1));
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ui-fg-muted, #a09a8b);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  white-space: nowrap;
+}
+.sb-toggle-all:hover:not(:disabled) {
+  color: var(--ui-fg-strong, #2b2823);
+  border-color: var(--ui-border-strong, rgba(0,0,0,0.22));
+}
+.sb-toggle-all:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.sb-toggle-all-text {
+  font-size: 11px;
+}
 .toc {
   flex: 1;
   min-height: 0;
@@ -158,27 +282,44 @@ defineExpose({ el: asideRef })
 }
 .toc-item {
   display: flex;
-  align-items: baseline;
-  gap: 7px;
-  padding: 8px 10px;
-  margin-left: calc(var(--depth, 0) * 14px);
-  font-size: 13px;
-  line-height: 1.45;
-  border-radius: 7px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 7px 10px;
+  margin-left: calc(var(--depth, 0) * 18px);
+  font-size: 13.5px;
+  line-height: 1.5;
+  border-radius: 4px;
   cursor: pointer;
-  color: var(--ui-fg, #514c43);
-  transition:
-    background 0.15s ease,
-    color 0.15s ease;
+  color: var(--ui-fg, #5b564b);
+  transition: color 0.15s ease;
+  user-select: none;
 }
-.toc-dot {
-  flex: 0 0 4px;
-  width: 4px;
-  height: 4px;
-  margin-top: 2px;
-  border-radius: 50%;
-  background: var(--ui-fg-muted, #d8d4c8);
-  opacity: 0.6;
+.toc-arrow {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 10px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-fg-muted, #9a9484);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.18s ease, color 0.15s ease;
+  transform: rotate(0deg);
+}
+.toc-arrow.expanded {
+  transform: rotate(90deg);
+}
+.toc-arrow:hover {
+  color: var(--ui-fg-strong, #2b2823);
+}
+.toc-arrow-placeholder {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 10px;
 }
 .toc-label {
   min-width: 0;
@@ -186,24 +327,19 @@ defineExpose({ el: asideRef })
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.toc-item.d0 {
-  font-weight: 600;
-  color: var(--ui-fg-strong, #2b2823);
-}
-.toc-item.d0 .toc-dot {
-  background: var(--ui-fg-muted, #c9c4b4);
-}
 .toc-item:hover {
-  background: var(--ui-hover, #f6f4ec);
+  color: var(--ui-fg-strong, #1f1c16);
+}
+.toc-item:hover .toc-label {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .toc-item.active {
-  background: var(--ui-active-bg, #f1efe6);
-  color: var(--ui-active-fg, #7a5a1e);
+  color: var(--ui-active-fg, #8a5a12);
   font-weight: 600;
 }
-.toc-item.active .toc-dot {
-  background: var(--ui-active-fg, #c79a3b);
-  box-shadow: 0 0 0 2px rgba(199, 154, 59, 0.16);
+.toc-item.active .toc-arrow {
+  color: var(--ui-active-fg, #8a5a12);
 }
 .toc-empty {
   flex: 1;

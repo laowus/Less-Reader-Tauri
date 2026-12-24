@@ -20,6 +20,9 @@ export interface EditableChapter {
   level: number
   images: string[]
   section?: number
+  href?: string
+  anchor?: string
+  sourceHref?: string
 }
 
 export interface EditableDocument {
@@ -59,11 +62,27 @@ const cleanText = (value: string | null | undefined): string =>
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 
+function isPlaceholderTitle(text: string): boolean {
+  const value = cleanText(text)
+  if (!value) return true
+  if (value.toLowerCase().indexOf('this page contains') === 0) return true
+  if (/^\d+$/.test(value)) return true
+  if (/^第\s*\d+\s*页$/.test(value)) return true
+  if (/^page\s*\d+$/i.test(value)) return true
+  let letters = 0
+  for (const ch of value) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch.charCodeAt(0) >= 0x4e00) letters += 1
+  }
+  return letters === 0
+}
+
 function firstHeading(doc: Document): string {
   for (const el of Array.from(doc.querySelectorAll('h1, h2, h3, h4, h5, h6')) as HTMLElement[]) {
     const text = cleanText(el.textContent)
-    if (text) return text
+    if (text && !isPlaceholderTitle(text)) return text
   }
+  const title = cleanText(doc.querySelector('title')?.textContent)
+  if (title && !isPlaceholderTitle(title)) return title
   return ''
 }
 
@@ -77,9 +96,27 @@ interface TocNode {
   subitems?: TocNode[] | null
 }
 
+const safeDecode = (value: string): string => {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 function normalizeHref(href: string): string {
   const noFragment = href.split('#')[0]
-  return noFragment.replace(/^\.\//, '').replace(/^\//, '')
+  let value = noFragment.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '')
+  try {
+    value = decodeURI(value)
+  } catch {
+    value = noFragment
+  }
+  return value.toLowerCase()
+}
+
+function normalizeHrefPath(href: string): string {
+  return normalizeHref(href).split('/').pop() ?? ''
 }
 
 function buildTocLevelMap(toc: unknown): Map<string, number> {
@@ -88,13 +125,30 @@ function buildTocLevelMap(toc: unknown): Map<string, number> {
     if (!items) return
     for (const item of items) {
       if (item.href) {
-        const key = normalizeHref(item.href)
+        const key = normalizeHrefPath(item.href)
         if (key && !map.has(key)) map.set(key, depth)
       }
       if (item.subitems?.length) walk(item.subitems, depth + 1)
     }
   }
   walk(toc as TocNode[] | null | undefined, 1)
+  return map
+}
+
+function buildTocAnchorMap(toc: unknown): Map<string, string> {
+  const map = new Map<string, string>()
+  const walk = (items: TocNode[] | null | undefined) => {
+    if (!items) return
+    for (const item of items) {
+      if (item.href && item.href.indexOf('#') >= 0) {
+        const key = normalizeHrefPath(item.href)
+        const anchor = item.href.split('#')[1] ?? ''
+        if (key && anchor && !map.has(key)) map.set(key, anchor)
+      }
+      if (item.subitems?.length) walk(item.subitems)
+    }
+  }
+  walk(toc as TocNode[] | null | undefined)
   return map
 }
 
@@ -105,7 +159,7 @@ function buildTocLabelMap(toc: unknown): Map<string, string> {
     for (const item of items) {
       const label = formatLanguageMap(item.label).trim()
       if (item.href && label) {
-        const key = normalizeHref(item.href)
+        const key = normalizeHrefPath(item.href)
         if (key && !map.has(key)) map.set(key, label)
       }
       if (item.subitems?.length) walk(item.subitems)
@@ -128,7 +182,7 @@ async function resolveToc(toc: unknown): Promise<unknown> {
 
 function resolveChapterLevel(href: string, levels: Map<string, number>, isVolume: boolean): number {
   if (href) {
-    const key = normalizeHref(href)
+    const key = normalizeHrefPath(href)
     const level = levels.get(key)
     if (level) return level
   }
@@ -188,26 +242,34 @@ function tocToSections(
   return map.size ? map : null
 }
 
-function buildNcxNavPoints(chapters: EditableChapter[], chapterIds: string[]): string {
+﻿﻿function buildNcxNavPoints(chapters: EditableChapter[], chapterIds: string[]): string {
   const lines: string[] = []
-  const stack: number[] = []
   let order = 0
+  let open = 0
+  let navId = 0
   chapters.forEach((chapter, i) => {
-    const level = Math.max(1, chapter.level || 1)
+    const baseId = (chapterIds[i] ?? "chapter" + (i + 1)) + ".xhtml"
+    const src = baseId + (chapter.anchor ? "#" + chapter.anchor : "")
+    const label = chapter.title || String(i + 1)
+    const rawLevel = Math.max(1, chapter.level || 1)
+    const level = rawLevel > open + 1 ? open + 1 : rawLevel
     order += 1
-    const point = `<navPoint id="navPoint-${i + 1}" playOrder="${order}"><navLabel><text>${escapeXml(chapter.title || `${i + 1}`)}</text></navLabel><content src="OEBPS/${chapterIds[i] ?? `chapter${i + 1}`}.xhtml"/>`
-    while (stack.length >= level) {
-      lines.push('</navPoint>')
-      stack.pop()
+    navId += 1
+    if (open > 0) {
+      const closes = open - level + 1
+      for (let c = 0; c < closes && open > 0; c++) {
+        lines.push("</navPoint>")
+        open -= 1
+      }
     }
-    lines.push(point)
-    stack.push(level)
+    lines.push("<navPoint id=\"navPoint-" + navId + "\" playOrder=\"" + order + "\"><navLabel><text>" + escapeXml(label) + "</text></navLabel><content src=\"" + src + "\"/>")
+    open += 1
   })
-  while (stack.length) {
-    lines.push('</navPoint>')
-    stack.pop()
+  while (open > 0) {
+    lines.push("</navPoint>")
+    open -= 1
   }
-  return lines.join('\n')
+  return lines.join("\n")
 }
 
 const IMAGE_TOKEN = /\[\[IMG:([^\]]+)\]\]/g
@@ -334,7 +396,10 @@ function extractImagesFromDoc(doc: Document, sectionHref: string, zipImages: Map
     }
     const block = HTML_BLOCK_TAGS.has(tag)
     if (block) {
-      htmlParts.push('<p>')
+      const elId = el.getAttribute('id')
+      const headingTag = /^h[1-6]$/.test(tag) ? tag : 'p'
+      const idAttr = elId ? ' id="' + escapeHtmlAttr(elId) + '"' : ''
+      htmlParts.push('<' + headingTag + idAttr + '>')
       textParts.push('\n')
     }
     const inlineStyle = HTML_INLINE_STYLE[tag]
@@ -346,7 +411,8 @@ function extractImagesFromDoc(doc: Document, sectionHref: string, zipImages: Map
       htmlParts.push(`</${inlineStyle}>`)
     }
     if (block) {
-      htmlParts.push('</p>')
+      const headingTag = /^h[1-6]$/.test(tag) ? tag : 'p'
+      htmlParts.push('</' + headingTag + '>')
       textParts.push('\n')
     }
   }
@@ -362,8 +428,7 @@ function extractImagesFromDoc(doc: Document, sectionHref: string, zipImages: Map
   let html = htmlParts.join('')
   html = html
     .replace(/<p>\s*<\/p>/g, '')
-    .replace(/<p><p>/g, '<p>')
-    .replace(/<\/p><\/p>/g, '</p>')
+    .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
     .trim()
 
@@ -422,6 +487,7 @@ export async function extractEditableDocument(path: string): Promise<EditableDoc
     const resolvedToc = await resolveToc(book.toc)
     const tocLevels = buildTocLevelMap(resolvedToc)
     const tocLabels = buildTocLabelMap(resolvedToc)
+    const tocAnchors = buildTocAnchorMap(resolvedToc)
     const hrefs = collectTocHrefsByOrder(resolvedToc)
     const orderedToc = collectTocByOrder(resolvedToc)
     const resolveHref = (book as unknown as {
@@ -444,34 +510,109 @@ export async function extractEditableDocument(path: string): Promise<EditableDoc
         )
       : null
 
-    for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
-      const section = sections[sectionIndex]
-      if (typeof section.createDocument !== 'function') continue
-      let doc: Document | null = null
+﻿    const resolveIndex = (href: string): number | undefined => {
+      if (!href) return undefined
       try {
-        doc = (await section.createDocument()) ?? null
+        const index = resolveHref?.call(book, href)?.index
+        return typeof index === 'number' && index >= 0 ? index : undefined
       } catch {
-        doc = null
+        return undefined
       }
-      if (!doc) continue
-      const sectionHref = typeof section.id === 'string' ? section.id : ''
+    }
+
+    const pushChapter = (
+      titleText: string,
+      sectionIndex: number,
+      doc: Document,
+      anchor?: string,
+      depth?: number,
+      sourceHref?: string,
+    ) => {
+      const section = sections[sectionIndex]
+      const sectionHref = (typeof section?.id === 'string' ? section.id : sourceHref) ?? ''
+      const sectionKey = normalizeHrefPath(sectionHref)
       const heading = firstHeading(doc)
-      const tocLabel = tocLabels.get(normalizeHref(sectionHref))
-      const orderedLabel = orderedTitleMap?.get(sectionIndex)?.label
-      const chapterTitle = tocLabel || orderedLabel || heading || `${chapters.length + 1}`
-      const orderedDepth = orderedTitleMap?.get(sectionIndex)?.depth
+      const finalTitle = titleText || heading || `${chapters.length + 1}`
       const extracted = extractImagesFromDoc(doc, sectionHref, zipImages, images)
-      if (!extracted.text && !extracted.imageKeys.length) continue
-      const isVolume = isVolumeHeading(chapterTitle)
+      if (!extracted.text && !extracted.imageKeys.length) return false
+      const isVolume = isVolumeHeading(finalTitle)
       chapters.push({
-        title: chapterTitle,
+        title: finalTitle,
         text: extracted.text,
         html: extracted.html,
         isVolume,
-        level: orderedDepth ?? resolveChapterLevel(sectionHref, tocLevels, isVolume),
+        level: depth ?? resolveChapterLevel(sectionHref, tocLevels, isVolume),
         images: extracted.imageKeys,
         section: sectionIndex,
+        href: sectionKey,
+        anchor: anchor || (sectionKey ? tocAnchors.get(sectionKey) : undefined),
+        sourceHref: sourceHref || sectionHref,
       })
+      return true
+    }
+
+    const docCache = new Map<number, Document | null>()
+    const loadDoc = async (sectionIndex: number): Promise<Document | null> => {
+      if (docCache.has(sectionIndex)) return docCache.get(sectionIndex) ?? null
+      const section = sections[sectionIndex]
+      let doc: Document | null = null
+      if (section && typeof section.createDocument === 'function') {
+        try {
+          doc = (await section.createDocument()) ?? null
+        } catch {
+          doc = null
+        }
+      }
+      docCache.set(sectionIndex, doc)
+      return doc
+    }
+
+    const tocNodeList = resolvedToc as TocNode[] | null | undefined
+    let tocChapterCount = 0
+    if (Array.isArray(tocNodeList) && tocNodeList.length) {
+      const visitedDocs = new Set<number>()
+      const walkToc = async (items: TocNode[], depth: number) => {
+        for (const item of items) {
+          const href = item.href ? String(item.href) : ''
+          if (href) {
+            const index = resolveIndex(href)
+            if (index !== undefined) {
+              const doc = await loadDoc(index)
+              if (doc) {
+                const rawAnchor = href.split('#')[1]
+                const anchor = rawAnchor ? safeDecode(rawAnchor) : undefined
+                const label = formatLanguageMap(item.label).trim()
+                const isNewDoc = !visitedDocs.has(index)
+                visitedDocs.add(index)
+                const ok = pushChapter(
+                  label,
+                  index,
+                  doc,
+                  isNewDoc ? anchor : (anchor ?? undefined),
+                  depth,
+                  href,
+                )
+                if (ok) tocChapterCount += 1
+              }
+            }
+          }
+          if (item.subitems?.length) await walkToc(item.subitems, depth + 1)
+        }
+      }
+      await walkToc(tocNodeList, 1)
+    }
+
+    if (!tocChapterCount) {
+      for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+        const doc = await loadDoc(sectionIndex)
+        if (!doc) continue
+        const sectionHref = typeof sections[sectionIndex]?.id === 'string' ? (sections[sectionIndex]!.id as string) : ''
+        const sectionKey = normalizeHrefPath(sectionHref)
+        const tocLabel = tocLabels.get(sectionKey)
+        const orderedLabel = orderedTitleMap?.get(sectionIndex)?.label
+        const orderedDepth = orderedTitleMap?.get(sectionIndex)?.depth
+        pushChapter(tocLabel || orderedLabel || '', sectionIndex, doc, undefined, orderedDepth, sectionHref)
+      }
     }
 
     if (!chapters.length && !readOnlyReason) readOnlyReason = '未能从该书籍中提取出可编辑的正文'
@@ -632,6 +773,19 @@ function renderChapterHtml(chapter: EditableChapter, options: ExportOptions, ima
     img.setAttribute('alt', '')
     img.setAttribute('class', 'book-image')
   }
+  if (chapter.anchor) {
+    const hasAnchor = root.querySelector('#' + CSS.escape(chapter.anchor))
+    if (!hasAnchor) {
+      const first = root.firstElementChild
+      if (first) {
+        first.setAttribute('id', chapter.anchor)
+      } else {
+        const span = document.createElement('span')
+        span.setAttribute('id', chapter.anchor)
+        root.insertBefore(span, root.firstChild)
+      }
+    }
+  }
   const prefix = options.linePrefix ? escapeHtmlText(options.linePrefix) : ''
   const nodes = Array.from(root.childNodes)
   if (!prefix) return root.innerHTML
@@ -701,13 +855,25 @@ p { text-indent: 2em; margin: 0.4em 0; }
 .book-image { display: block; text-align: center; margin: 1em auto; max-width: 100%; height: auto; page-break-inside: avoid; }`
   await zipWriter.add('OEBPS/style.css', new TextReader(css), zipWriteOptions)
 
-  const resolveSrc = (key: string) => imageIndexes.get(key)?.name ?? ''
+﻿  const resolveSrc = (key: string) => imageIndexes.get(key)?.name ?? ''
 
   const chapterIds: string[] = []
+  const fileBySource = new Map<string, string>()
+  const writtenFiles = new Set<string>()
   for (let i = 0; i < doc.chapters.length; i++) {
     const chapter = doc.chapters[i]!
-    const id = `chapter${i + 1}`
-    chapterIds.push(id)
+    const sourceKey = (chapter.sourceHref ?? chapter.href ?? '').split('#')[0]
+    let id = fileBySource.get(sourceKey)
+    if (!id) {
+      const fromHref = (chapter.href ?? '').split('/').pop() ?? ''
+      const baseName = fromHref.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]/g, '_') || `chapter${i + 1}`
+      id = chapterIds.includes(baseName) ? `${baseName}_${i + 1}` : baseName
+      chapterIds.push(id)
+      if (sourceKey) fileBySource.set(sourceKey, id)
+    }
+    chapterIds[i] = id
+    if (writtenFiles.has(id)) continue
+    writtenFiles.add(id)
     const inner = renderChapterHtml(chapter, options, resolveSrc)
     const chapterTitle = escapeHtmlText(chapter.title || `${i + 1}`)
     const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -731,11 +897,12 @@ ${inner}
     await zipWriter.add(`OEBPS/${info.name}`, new Uint8ArrayReader(info.image.data), zipWriteOptions)
   }
 
+  const bookId = 'urn:uuid:edited-' + Math.random().toString(36).slice(2)
   const navItems = buildNcxNavPoints(doc.chapters, chapterIds)
   const maxDepth = Math.max(1, ...doc.chapters.map((chapter) => chapter.level || 1))
   const tocNcx = `<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-  <head><meta name="dtb:uid" content="book-id"/><meta name="dtb:depth" content="${maxDepth}"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head>
+  <head><meta name="dtb:uid" content="${bookId}"/><meta name="dtb:depth" content="${maxDepth}"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head>
   <docTitle><text>${escapeXml(title)}</text></docTitle>
   <docAuthor><text>${escapeXml(author)}</text></docAuthor>
   <navMap>
@@ -744,15 +911,16 @@ ${navItems}
 </ncx>`
   await zipWriter.add('OEBPS/toc.ncx', new TextReader(tocNcx), zipWriteOptions)
 
-  const chapterManifest = chapterIds.map((id, i) => `<item id="chap${i + 1}" href="OEBPS/${id}.xhtml" media-type="application/xhtml+xml"/>`).join('\n')
-  const spine = chapterIds.map((_, i) => `<itemref idref="chap${i + 1}"/>`).join('\n')
+  const uniqueIds = Array.from(new Set(chapterIds))
+  const chapterManifest = uniqueIds.map((id, i) => `<item id="chap${i + 1}" href="OEBPS/${id}.xhtml" media-type="application/xhtml+xml"/>`).join('\n')
+  const spine = uniqueIds.map((_, i) => `<itemref idref="chap${i + 1}"/>`).join('\n')
   const contentOpf = `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>${escapeXml(title)}</dc:title>
     <dc:language>${escapeXml(language)}</dc:language>
     <dc:creator>${escapeXml(author)}</dc:creator>
-    <dc:identifier id="book-id">urn:uuid:edited-${Math.random().toString(36).slice(2)}</dc:identifier>
+    <dc:identifier id="book-id">${bookId}</dc:identifier>
   </metadata>
   <manifest>
 ${chapterManifest}
