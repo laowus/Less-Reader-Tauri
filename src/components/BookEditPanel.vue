@@ -37,6 +37,17 @@ const dragOverIndex = ref(-1)
 const currentChapter = computed(() => doc.value?.chapters[chapterIndex.value] ?? null)
 const chapterCount = computed(() => doc.value?.chapters.length ?? 0)
 const editable = computed(() => !!doc.value && doc.value.chapters.length > 0)
+const canSaveBack = computed(() => {
+  if (!props.bookPath) return false
+  if (isTxtSource(props.bookPath)) return true
+  return /\.epub$/i.test(props.bookPath)
+})
+const saveHint = computed(() => {
+  if (!props.bookPath) return ''
+  if (isTxtSource(props.bookPath)) return '保存将覆盖该 TXT 转换出的 EPUB 缓存，原 TXT 文件不变'
+  if (!canSaveBack.value) return '该格式不支持原地保存，请使用「导出」另存为 EPUB / TXT'
+  return '保存将直接覆盖原书籍文件'
+})
 const totalChars = computed(() => {
   editVersion.value
   return doc.value ? doc.value.chapters.reduce((sum, c) => sum + chapterSourceText(c).replace(/\[\[IMG:[^\]]+\]\]/g, '').length, 0) : 0
@@ -470,7 +481,7 @@ async function doExport() {
 }
 
 async function doSave() {
-  if (!doc.value || saving.value) return
+  if (!doc.value || saving.value || !canSaveBack.value) return
   saving.value = true
   errorText.value = ''
   try {
@@ -667,8 +678,13 @@ onBeforeUnmount(() => {
           </div>
           <div class="foot-actions">
             <span v-if="errorText" class="foot-error">{{ errorText }}</span>
-            <span v-else class="foot-hint">{{ isTxtSource(bookPath) ? '保存将覆盖该 TXT 转换出的 EPUB 缓存，原 TXT 文件不变' : '保存将直接覆盖原书籍文件' }}</span>
-            <button class="edit-btn primary" :disabled="saving || exporting" @click="doSave">
+            <span v-else class="foot-hint">{{ saveHint }}</span>
+            <button
+              class="edit-btn primary"
+              :disabled="!canSaveBack || saving || exporting"
+              :title="canSaveBack ? '' : '该格式不支持原地保存，请使用导出'"
+              @click="doSave"
+            >
               <Loader2 v-if="saving" :size="15" class="spin" />
               <Save v-else :size="15" />
               <span>保存</span>
