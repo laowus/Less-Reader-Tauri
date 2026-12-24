@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import LibraryView from "./components/LibraryView.vue";
 import { addBooks, enrichBookMeta, enrichMissingMeta, listenFileDrop, reloadBooks, stopListenFileDrop, type BookItem } from "./core/useLibrary";
 import { chooseBookFiles } from "./core/reader";
-import { openReaderWindow } from "./core/windows";
+import { openEditorWindow, openReaderWindow } from "./core/windows";
 
 function parseMetaInBackground(items: BookItem[]) {
   for (const item of items) void enrichBookMeta(item);
@@ -21,6 +21,10 @@ async function onPick() {
 
 async function onOpenBook(path: string, id: string) {
   await openReaderWindow(path, id);
+}
+
+async function onEditBook(path: string, id: string, title: string) {
+  await openEditorWindow(path, id, title);
 }
 
 let unlistenLibrary: (() => void) | null = null;
@@ -55,7 +59,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
-    <LibraryView @open="onOpenBook" @pick="onPick" />
+    <LibraryView @open="onOpenBook" @edit="onEditBook" @pick="onPick" />
   </div>
 </template>
 

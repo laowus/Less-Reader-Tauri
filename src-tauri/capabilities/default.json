@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for all app windows including reader windows",
-  "windows": ["main", "reader-*"],
+  "description": "Capability for all app windows including reader and editor windows",
+  "windows": ["main", "reader-*", "editor-*"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
@@ -21,6 +21,7 @@
     "core:webview:allow-create-webview-window",
     "opener:default",
     "dialog:allow-open",
+    "dialog:allow-save",
     "websocket:default"
   ]
 }

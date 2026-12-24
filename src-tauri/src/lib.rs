@@ -39,6 +39,76 @@ fn release_opened_file(token: String, state: State<'_, OpenedFile>) {
     state.0.lock().unwrap().remove(&token);
 }
 
+#[tauri::command]
+fn save_export_text(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_export_bytes(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+}
+
+fn derived_epub_path(app: &tauri::AppHandle, source: &str) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("derived-epub");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    use std::hash::{Hash, Hasher};
+    "v2".hash(&mut hasher);
+    source.hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(source) {
+        meta.len().hash(&mut hasher);
+        if let Ok(modified) = meta.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                dur.as_millis().hash(&mut hasher);
+            }
+        }
+    }
+    let stem = std::path::Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book");
+    let safe: String = stem
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    Ok(dir.join(format!("{}-{:016x}.epub", safe, hasher.finish())))
+}
+
+#[tauri::command]
+fn write_derived_epub(
+    app: tauri::AppHandle,
+    source: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let target = derived_epub_path(&app, &source)?;
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn derived_epub_of(app: tauri::AppHandle, source: String) -> Result<Option<String>, String> {
+    let target = derived_epub_path(&app, &source)?;
+    if std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
+        Ok(Some(target.to_string_lossy().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn remove_derived_epub(app: tauri::AppHandle, source: String) -> Result<(), String> {
+    let target = derived_epub_path(&app, &source)?;
+    if target.exists() {
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -51,6 +121,11 @@ pub fn run() {
             open_epub,
             read_opened_file,
             release_opened_file,
+            save_export_text,
+            save_export_bytes,
+            write_derived_epub,
+            derived_epub_of,
+            remove_derived_epub,
             fonts::list_system_fonts,
             tts::tts_system_voices,
             tts::tts_system_speak

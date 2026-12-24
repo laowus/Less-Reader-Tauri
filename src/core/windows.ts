@@ -61,6 +61,50 @@ export function readerBookParams(): { path: string; id: string } | null {
   }
 }
 
+export function editorBookParams(): { path: string; title: string } | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("mode") !== "editor") return null;
+    const path = params.get("book");
+    if (!path) return null;
+    return { path, title: params.get("title") ?? "" };
+  } catch {
+    return null;
+  }
+}
+
+export async function openEditorWindow(path: string, id: string, title?: string): Promise<void> {
+  const label = await reserveWindowLabel("editor");
+  const params = new URLSearchParams();
+  params.set("mode", "editor");
+  params.set("book", path);
+  params.set("id", id);
+  params.set("title", title ?? "");
+  params.set("label", label);
+
+  const devUrl = import.meta.env.VITE_DEV_SERVER_URL as string | undefined;
+  const url = devUrl ? `${devUrl}?${params.toString()}` : `?${params.toString()}`;
+
+  const win = new WebviewWindow(label, {
+    url,
+    title: title ?? "编辑导出",
+    width: 960,
+    height: 680,
+    minWidth: 560,
+    minHeight: 420,
+    center: true,
+    resizable: true,
+    decorations: false,
+  });
+  win.once("tauri://created", () => {
+    pendingLabels.delete(label);
+  });
+  win.once("tauri://error", (e) => {
+    pendingLabels.delete(label);
+    console.error("[window] create editor window failed", e);
+  });
+}
+
 export function isReaderWindow(): boolean {
   try {
     return getCurrentWindow().label.startsWith("reader");
