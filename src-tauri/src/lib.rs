@@ -109,6 +109,126 @@ fn remove_derived_epub(app: tauri::AppHandle, source: String) -> Result<(), Stri
     Ok(())
 }
 
+fn safe_key(key: &str, fallback: &str) -> String {
+    let cleaned: String = key
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn book_cache_path(app: &tauri::AppHandle, key: &str) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("books-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let name = format!("{}.epub", safe_key(key, "book"));
+    Ok(dir.join(name))
+}
+
+#[tauri::command]
+fn import_book(
+    app: tauri::AppHandle,
+    source: String,
+    key: String,
+    bytes: Option<Vec<u8>>,
+) -> Result<String, String> {
+    let target = book_cache_path(&app, &key)?;
+    match bytes {
+        Some(mut data) => {
+            if data.is_empty() {
+                return Err("缓存内容为空".into());
+            }
+            std::fs::write(&target, &data).map_err(|e| e.to_string())?;
+            data.clear();
+        }
+        None => {
+            let src = std::path::Path::new(&source);
+            if !src.is_file() {
+                return Err(format!("原文件不存在：{}", source));
+            }
+            std::fs::copy(src, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    if std::fs::metadata(&target).map(|m| m.len() == 0).unwrap_or(true) {
+        return Err("缓存写入失败".into());
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn book_cache_of(app: tauri::AppHandle, key: String) -> Result<Option<String>, String> {
+    let target = book_cache_path(&app, &key)?;
+    if std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
+        Ok(Some(target.to_string_lossy().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn remove_book_cache(app: tauri::AppHandle, key: String) -> Result<(), String> {
+    let target = book_cache_path(&app, &key)?;
+    if target.exists() {
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn books_cache_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("books-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_books_cache_dir(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("books-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("当前平台不支持打开目录".into())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -126,6 +246,11 @@ pub fn run() {
             write_derived_epub,
             derived_epub_of,
             remove_derived_epub,
+            import_book,
+            book_cache_of,
+            remove_book_cache,
+            books_cache_dir,
+            open_books_cache_dir,
             fonts::list_system_fonts,
             tts::tts_system_voices,
             tts::tts_system_speak

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, FilePenLine, FolderOpen, Info, ImagePlus, Trash2, UploadCloud, X } from "lucide-vue-next";
+import { BookOpen, FilePenLine, FolderOpen, HardDrive, Info, ImagePlus, Trash2, UploadCloud, X } from "lucide-vue-next";
 import WindowControls from "./WindowControls.vue";
-import { addBooks, books, clearBookCover, dragState, removeBook, setBookCover, setBookMeta, type BookItem } from "../core/useLibrary";
+import { openBooksCacheDir } from "../core/bookCache";
+import { addBooks, books, clearBookCover, dragState, removeBook, resetBookCache, setBookCover, setBookMeta, type BookItem } from "../core/useLibrary";
 
 const emit = defineEmits<{
   (e: "open", path: string, id: string): void;
@@ -67,6 +68,20 @@ function resetCover() {
   if (book) clearBookCover(book.id);
 }
 
+const restoring = ref(false);
+
+async function restoreOriginal() {
+  const book = infoTarget.value;
+  if (!book || restoring.value) return;
+  if (!window.confirm("确定要用原文件重新生成书籍副本吗？已编辑的内容将丢失（原文件不受影响）。")) return;
+  restoring.value = true;
+  try {
+    await resetBookCache(book.id);
+  } finally {
+    restoring.value = false;
+  }
+}
+
 function onDragEnter(e: DragEvent) {
   e.preventDefault();
   hoverDragging.value = true;
@@ -109,6 +124,22 @@ function onRemove(e: MouseEvent, book: BookItem) {
   removeBook(book.id);
 }
 
+const cacheOpening = ref(false);
+const cacheError = ref("");
+
+async function onOpenCache() {
+  if (cacheOpening.value) return;
+  cacheOpening.value = true;
+  cacheError.value = "";
+  try {
+    const result = await openBooksCacheDir();
+    if (!result.ok) cacheError.value = result.error || "打开缓存目录失败";
+  } finally {
+    cacheOpening.value = false;
+  }
+  if (cacheError.value) setTimeout(() => (cacheError.value = ""), 4000);
+}
+
 function formatDate(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
@@ -149,7 +180,17 @@ defineExpose({ addBooks });
           <FolderOpen :size="15" />
           <span>添加书籍</span>
         </button>
+        <button
+          class="lib-btn"
+          title="打开书籍缓存目录（书籍副本所在文件夹）"
+          :disabled="cacheOpening"
+          @click="onOpenCache"
+        >
+          <HardDrive :size="15" />
+          <span>{{ cacheOpening ? "打开中…" : "打开缓存" }}</span>
+        </button>
       </div>
+      <div v-if="cacheError" class="cache-error">{{ cacheError }}</div>
       <WindowControls class="no-drag" inline @close="exitApp" />
     </header>
 
@@ -265,9 +306,22 @@ defineExpose({ addBooks });
               <span>格式</span>
               <span>{{ formatTag(infoTarget.format) }}</span>
             </div>
+            <div class="info-field readonly">
+              <span>副本</span>
+              <span class="info-file" :title="infoTarget.cachePath || ''">
+                {{ infoTarget.cachePath ? "已生成（编辑只改副本）" : "生成中 / 读取原文件" }}
+              </span>
+            </div>
           </div>
         </div>
         <footer class="info-foot">
+          <button
+            class="info-btn ghost"
+            :disabled="restoring || !infoTarget.cachePath"
+            @click="restoreOriginal"
+          >
+            <span>{{ restoring ? "还原中…" : "还原原文件" }}</span>
+          </button>
           <button class="info-btn ghost" @click="closeInfo">取消</button>
           <button class="info-btn primary" @click="saveInfo">保存</button>
         </footer>
@@ -348,6 +402,25 @@ defineExpose({ addBooks });
 }
 .lib-btn:hover {
   background: #f0eee8;
+}
+.lib-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.lib-btn:disabled:hover {
+  background: #faf9f6;
+}
+.cache-error {
+  position: absolute;
+  top: 44px;
+  right: 104px;
+  max-width: 280px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(200, 60, 60, 0.12);
+  color: #a33;
+  font-size: 11.5px;
+  z-index: 30;
 }
 .lib-btn.primary {
   border-color: #2f6feb;

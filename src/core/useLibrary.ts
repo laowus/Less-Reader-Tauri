@@ -2,6 +2,7 @@ import { ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { readBookMeta } from "./reader";
 import { dropDerivedEpub } from "./derivedEpub";
+import { cacheKeyOf, ensureBookCache, isCacheablePath, dropBookCache } from "./bookCache";
 
 export interface BookItem {
   id: string;
@@ -14,6 +15,7 @@ export interface BookItem {
   title?: string;
   author?: string;
   metaChecked?: boolean;
+  cachePath?: string;
 }
 
 const BOOK_KEY = "hreader:books";
@@ -87,8 +89,48 @@ export function addBooks(paths: string[]): BookItem[] {
     existingPaths.add(path);
     added.push(createBook(path));
   }
-  if (added.length) books.value = persistBooks([...added, ...books.value]);
+  if (added.length) {
+    books.value = persistBooks([...added, ...books.value]);
+    for (const item of added) void prepareBookCache(item.id, item.path);
+  }
   return added;
+}
+
+export function setBookCachePath(id: string, cachePath: string) {
+  const item = books.value.find((b) => b.id === id);
+  if (!item || !cachePath || item.cachePath === cachePath) return;
+  item.cachePath = cachePath;
+  books.value = persistBooks([...books.value]);
+}
+
+export async function prepareBookCache(id: string, path: string): Promise<string | null> {
+  if (!id || !path || !isCacheablePath(path)) return null;
+  const item = books.value.find((b) => b.id === id);
+  const cached = item?.cachePath;
+  if (cached) return cached;
+  const ready = await ensureBookCache(path, cacheKeyOf(path, id));
+  if (ready) setBookCachePath(id, ready);
+  return ready;
+}
+
+export function prepareMissingCache(): void {
+  for (const item of books.value) {
+    if (item.cachePath) continue;
+    if (!isCacheablePath(item.path)) continue;
+    void prepareBookCache(item.id, item.path);
+  }
+}
+
+export async function resetBookCache(id: string): Promise<boolean> {
+  const item = books.value.find((b) => b.id === id);
+  if (!item) return false;
+  await dropBookCache(cacheKeyOf(item.path, id));
+  if (item.cachePath) {
+    delete item.cachePath;
+    books.value = persistBooks([...books.value]);
+  }
+  const ready = await prepareBookCache(id, item.path);
+  return !!ready;
 }
 
 export function reloadBooks() {
@@ -102,7 +144,10 @@ export function reloadBooks() {
 
 export function removeBook(id: string) {
   const target = books.value.find((b) => b.id === id);
-  if (target) void dropDerivedEpub(target.path);
+  if (target) {
+    void dropDerivedEpub(target.path);
+    void dropBookCache(cacheKeyOf(target.path, id));
+  }
   books.value = persistBooks(books.value.filter((b) => b.id !== id));
 }
 

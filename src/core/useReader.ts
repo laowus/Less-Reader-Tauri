@@ -8,9 +8,7 @@ import {
   formatLanguageMap,
   getRendererView,
   openEpubInTauri,
-  makeTxtFromFile,
   makeHtmlFromFile,
-  isTxtPath,
   isHtmlPath,
   isPdfPath,
   readerCssFor,
@@ -27,8 +25,8 @@ import {
   type TocItem,
   type BookLike,
 } from "./reader";
-import { buildWindowToken } from "./windows";
-import { ensureDerivedEpub } from "./derivedEpub";
+import { buildWindowToken, readStoredBookId } from "./windows";
+import { ensureBookCache, rebuildBookCache } from "./bookCache";
 import {
   createPdfRenderer,
   makePdfBook,
@@ -123,6 +121,11 @@ export const readerStyle = ref<ReaderStyle>(readSavedStyle());
 let viewResizeObserver: ResizeObserver | null = null;
 let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 let reloadInFlight = false;
+let activeBookId = "";
+
+export function setActiveBookId(id: string) {
+  activeBookId = id;
+}
 
 function applyColumns(renderer: unknown) {
   const el = renderer as HTMLElement | undefined | null;
@@ -256,23 +259,42 @@ export function scheduleReloadCurrentBook(delay = 250) {
   }, delay);
 }
 
+export async function rebuildAndReloadCurrentBook(delay = 200) {
+  const path = lastPath.value;
+  const key = activeBookId || (path ? readStoredBookId(path) : "");
+  if (path && key) await rebuildBookCache(path, key);
+  scheduleReloadCurrentBook(delay);
+}
+
 async function reloadCurrentBook() {
   const view = viewRef.value;
   const host = view?.parentElement;
   const path = lastPath.value;
   if (!view || !host || !path || reloadInFlight) return;
-  const firstDoc = rendererDocuments()[0];
-  const cfi = firstDoc ? readCfiFromDocument(firstDoc) : null;
-  const lastLocation =
-    (view as unknown as { lastLocation?: unknown }).lastLocation ?? null;
+  const index = currentSectionIndex();
+  const viewWithFractions = view as unknown as {
+    getSectionFractions?: () => number[];
+    goTo?: (target: unknown) => Promise<void>;
+    renderer?: { goTo?: (target: unknown) => Promise<void> };
+  };
+  const fractions = viewWithFractions.getSectionFractions?.() ?? [];
+  let anchorFraction: number | null = null;
+  if (index >= 0 && fractions.length) {
+    const start = fractions[index] ?? 0;
+    const end = fractions[index + 1] ?? 1;
+    const span = end - start;
+    anchorFraction = index === fractions.length - 1
+      ? start
+      : Math.min(1, Math.max(0, start + span * progress.value));
+  }
   reloadInFlight = true;
   try {
-    const ok = await openBook(path, host, lastLocation);
-    if (ok && cfi) {
+    const ok = await openBook(path, host, null, buildWindowToken("reader"), activeBookId);
+    if (ok && anchorFraction !== null) {
       try {
-        await viewRef.value?.goTo(cfi);
+        await viewRef.value?.goToFraction(anchorFraction);
       } catch {
-        /* 定位失败时保留 lastLocation 的位置 */
+        /* 定位失败时停留在书籍开头 */
       }
     }
   } finally {
@@ -622,12 +644,22 @@ export async function openBook(
   host: HTMLElement,
   lastLocation: unknown = null,
   token: string = buildWindowToken("reader"),
+  id: string = "",
 ): Promise<boolean> {
   loading.value = true;
   await closeBook();
   try {
     activeToken = token;
-    const file = await openEpubInTauri(path, token);
+    const cacheKey = id || readStoredBookId(path);
+    const cachePath = cacheKey ? await ensureBookCache(path, cacheKey) : null;
+    let file: File;
+    if (cachePath) {
+      const cacheToken = `cache-${token}`;
+      activeToken = cacheToken;
+      file = await openEpubInTauri(cachePath, cacheToken);
+    } else {
+      file = await openEpubInTauri(path, token);
+    }
     if (isPdfPath(file.name)) {
       const ok = await openPdfBook(path, file, host, lastLocation);
       if (ok) rememberPath(path);
@@ -650,10 +682,8 @@ export async function openBook(
     viewResizeObserver.observe(host);
 
     view.addEventListener("relocate", onRelocate);
-    const txtBook = isTxtPath(file.name) ? await makeTxtFromFile(file) : null;
-    if (txtBook) await ensureDerivedEpub(path, file);
     const htmlBook = isHtmlPath(file.name) ? await makeHtmlFromFile(file) : null;
-    await view.open((txtBook ?? htmlBook ?? file) as File | Blob | string | BookLike);
+    await view.open((htmlBook ?? file) as File | Blob | string | BookLike);
 
     const initialRenderer = view.renderer as unknown as HTMLElement & {
       setStyles?: (styles: string) => void;

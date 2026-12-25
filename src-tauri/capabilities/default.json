@@ -20,6 +20,14 @@
     "core:window:allow-create",
     "core:webview:allow-create-webview-window",
     "opener:default",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [
+        {
+          "path": "$APPCACHE/**"
+        }
+      ]
+    },
     "dialog:allow-open",
     "dialog:allow-save",
     "websocket:default"
