@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Bold, Code2, Download, FileText, ImagePlus, Italic, Loader2, Save, Trash2, Underline, X } from 'lucide-vue-next'
 import { DEFAULT_EXPORT_OPTIONS, EXPORT_FORMATS, chapterSourceText, extractEditableDocument, exportBookText, importImageFile, isTxtSource, listChapterImageKeys, saveBackEpub, type EditableChapter, type EditableDocument, type EditableImage, type ExportFormat, type ExportOptions } from '../core/bookEdit'
-import { ensureBookCache } from '../core/bookCache'
+import { cacheKeyOf, ensureBookCache } from '../core/bookCache'
 import { broadcastBookUpdated, readStoredBookId } from '../core/windows'
 
 const props = defineProps<{
@@ -117,7 +117,7 @@ async function load() {
   chapterIndex.value = 0
   try {
     const cacheKey = props.bookId || readStoredBookId(props.bookPath)
-    cachePath.value = cacheKey ? await ensureBookCache(props.bookPath, cacheKey) : null
+    cachePath.value = cacheKey ? await ensureBookCache(props.bookPath, cacheKeyOf(props.bookPath, cacheKey)) : null
     const readPath = cachePath.value ?? props.bookPath
     doc.value = await extractEditableDocument(readPath)
     if (props.bookTitle) doc.value.title = props.bookTitle

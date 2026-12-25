@@ -26,7 +26,7 @@ import {
   type BookLike,
 } from "./reader";
 import { buildWindowToken, readStoredBookId } from "./windows";
-import { ensureBookCache, rebuildBookCache } from "./bookCache";
+import { cacheKeyOf, ensureBookCache, rebuildBookCache } from "./bookCache";
 import {
   createPdfRenderer,
   makePdfBook,
@@ -262,7 +262,7 @@ export function scheduleReloadCurrentBook(delay = 250) {
 export async function rebuildAndReloadCurrentBook(delay = 200) {
   const path = lastPath.value;
   const key = activeBookId || (path ? readStoredBookId(path) : "");
-  if (path && key) await rebuildBookCache(path, key);
+  if (path && key) await rebuildBookCache(path, cacheKeyOf(path, key));
   scheduleReloadCurrentBook(delay);
 }
 
@@ -651,7 +651,7 @@ export async function openBook(
   try {
     activeToken = token;
     const cacheKey = id || readStoredBookId(path);
-    const cachePath = cacheKey ? await ensureBookCache(path, cacheKey) : null;
+    const cachePath = cacheKey ? await ensureBookCache(path, cacheKeyOf(path, cacheKey)) : null;
     let file: File;
     if (cachePath) {
       const cacheToken = `cache-${token}`;
