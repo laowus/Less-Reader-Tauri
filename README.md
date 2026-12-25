@@ -38,6 +38,35 @@
 
 ![语音朗读](snapshot/06.jpg)
 
+**编辑与导出** —— 左侧目录支持增删、层级升降与跨行拖动排序，右侧正文为富文本编辑器，可插入图片、切换源码视图，并提供独立的目录历史与正文历史撤销/重做。
+
+![编辑与导出](snapshot/07-annotated.png)
+
+> 标注说明（对应上图编号）：
+>
+> 1. **正文撤销 / 重做** —— 与目录历史互不影响，各自独立回退
+> 2. **加粗 B** / 3. **斜体 I** / 4. **下划线 U** / 5. **删除线 S** —— 基础内联格式
+> 3. **段落样式 H1 / H2 / H3 / 正文** —— 将当前段落设为标题或正文
+> 4. **对齐方式 左 / 居中 / 右** —— 段落对齐
+> 5. **字号 特小 ~ 超巨** —— 调整所选文字字号
+> 6. **文字颜色** —— 打开取色板设置字色
+> 7. **插入本地图片** —— 支持多选批量插入
+> 8. **删除图片** —— 删除光标所在处图片
+> 9. **源码切换** —— 在富文本视图与 HTML 源码之间切换
+> 10. **目录撤销 / 重做** —— 仅作用于目录结构，不影响正文内容
+> 11. **提升层级 ←** / 15. **降低层级 →** —— 按级缩进或提升当前章节
+> 12. **新增同级章节 +** —— 在当前章节下方插入
+> 13. **删除本章 ✕** —— 移除当前章节
+> 14. **拖动把手** —— 按住可跨多行平移排序，自动跟随层级
+> 15. **章节标题** —— 输入即同步到左侧目录
+> 16. **正文编辑区** —— 富文本 contenteditable
+> 17. **导出格式** —— TXT / EPUB 等
+> 18. **包含书名 / 作者** —— 写入导出元信息
+> 19. **保留空行** —— 空行视为分段
+> 20. **行首前缀** —— 如全角空格缩进
+> 21. **保存** —— 覆盖原书文件（会二次确认）
+> 22. **导出** —— 另存为新文件，不修改原书
+
 > 提示：预览图中书籍内容仅作演示，图片与文字版权归各自权利人所有。
 >
 > 语音朗读依赖在线语音服务，实际可用音色随服务方提供情况变化；如在线合成不可用，可切换为系统语音继续朗读。
@@ -57,21 +86,28 @@
   - 朗读窗口可独立置顶显示，便于边阅读边听。
 - **TXT / HTML**：自动转换为可阅读的内部书本，TXT 支持章节识别。
 - **PDF**：基于 pdf.js 渲染，支持预览图、目录、页面定位。
+- **编辑与导出**：
+  - **目录编辑**：新增同级 / 子级章节、删除章节、修改章名；目录以扁平数组存储，通过 `level` 字段模拟树形层级。
+  - **层级升降与拖动排序**：提升 / 降低层级调整缩进，按住拖动把手可跨多行平移，层级随目标位置自动调整。
+  - **正文富文本编辑**：加粗 / 斜体 / 下划线 / 删除线、段落样式（H1 / H2 / H3 / 正文）、对齐、字号、文字颜色、插入与删除图片，并可切换 HTML 源码视图。
+  - **两套独立撤销 / 重做**：目录结构历史与正文富文本历史互不干扰，可分别逐步回退。
+  - **保存**：编辑结果会重新打包为 EPUB 写回原书文件，覆盖前二次确认；TXT 来源的书写入其派生的缓存副本，不改动原 `.txt`。
+  - **导出**：另存为新文件，支持 TXT 与 EPUB；可选是否包含书名 / 作者、保留空行、设置行首前缀。
 - **无边框窗口**：`decorations: false` + 自定义标题栏与窗口控制（拖动、最小化、最大化、关闭）。
 
 ## 技术栈
 
-| 层 | 技术 |
-|---|---|
-| 桌面框架 | Tauri 2（Rust） |
-| 前端 | Vue 3（`<script setup>`）+ TypeScript |
-| 构建 | Vite 8 |
+| 层         | 技术                                                     |
+| ---------- | -------------------------------------------------------- |
+| 桌面框架   | Tauri 2（Rust）                                          |
+| 前端       | Vue 3（`<script setup>`）+ TypeScript                    |
+| 构建       | Vite 8                                                   |
 | 电子书渲染 | [foliate-js](https://github.com/johnfactotum/foliate-js) |
-| PDF 渲染 | pdfjs-dist |
-| 图标 | lucide-vue-next |
-| 朗读 | 前端 WebSocket 语音合成 + Tauri 系统语音命令 |
-| 系统字体 | font-enumeration（Rust） |
-| 打包 | Tauri CLI（NSIS / MSI） |
+| PDF 渲染   | pdfjs-dist                                               |
+| 图标       | lucide-vue-next                                          |
+| 朗读       | 前端 WebSocket 语音合成 + Tauri 系统语音命令             |
+| 系统字体   | font-enumeration（Rust）                                 |
+| 打包       | Tauri CLI（NSIS / MSI）                                  |
 
 ## 环境要求
 
@@ -99,13 +135,14 @@ npm run tauri build
 ```
 
 > 注意：
+>
 > - `npm run dev` 只在浏览器打开前端页面，涉及 Tauri API（文件对话框、多窗口、系统字体、朗读）的功能需在 `npm run tauri dev` 下使用。
 > - `npm run dev` 与 `npm run build` 会先执行 `scripts/sync-pdfjs.mjs`，把 pdfjs-dist 的 `cmaps`、`standard_fonts` 复制到 `public/pdfjs`，缺失时该步骤会被跳过。
 
 ## 项目结构
 
 ```
-hreader/
+lessreader/
 ├─ scripts/
 │  └─ sync-pdfjs.mjs          # 复制 pdfjs 的 cmaps / standard_fonts
 ├─ public/pdfjs/              # 运行时 PDF 资源（由 sync-pdfjs 生成）
@@ -172,28 +209,37 @@ hreader/
 
 读写窗口可枚举本机已安装字体：`fonts.rs` 使用 `font-enumeration` 遍历系统字体集合，Windows 下并用注册表做兜底，去重、排序后返回给前端填充字体列表。
 
+### 编辑与写回
+
+编辑逻辑集中在 `src/core/bookEdit.ts`，写盘统一走 Rust 命令：
+
+- `save_export_bytes(path, bytes)`：保存 EPUB 字节流，重新打包后的书直接覆盖原路径。
+- `save_export_text(path, content)`：导出纯文本时按 UTF-8 文本写入。
+- TXT / HTML 这类单一文本来源不直接改写源文件，而是先生成派生的 EPUB 缓存副本（`saveDerivedEpub`），编辑保存作用在该副本上；导出时也可从副本回填。
+- 保存前的覆盖确认与「未保存修改」拦截在 `BookEditPanel.vue` 中处理，避免误覆盖原书。
+
 ## 支持的格式
 
-| 扩展名 | 格式 | 说明 |
-|---|---|---|
-| `.epub` | EPUB | 基于 foliate-js |
-| `.mobi` / `.azw` / `.azw3` | Kindle | 基于 foliate-js |
-| `.fb2` / `.fbz` | FictionBook | 基于 foliate-js |
-| `.cbz` | 漫画压缩包 | 基于 foliate-js |
-| `.txt` | 纯文本 | 自动章节识别并转为内部书本 |
-| `.html` / `.htm` | 网页 | 转为内部书本 |
-| `.pdf` | PDF | 基于 pdf.js，固定版式，排版设置不可用 |
+| 扩展名                     | 格式        | 说明                                  |
+| -------------------------- | ----------- | ------------------------------------- |
+| `.epub`                    | EPUB        | 基于 foliate-js                       |
+| `.mobi` / `.azw` / `.azw3` | Kindle      | 基于 foliate-js                       |
+| `.fb2` / `.fbz`            | FictionBook | 基于 foliate-js                       |
+| `.cbz`                     | 漫画压缩包  | 基于 foliate-js                       |
+| `.txt`                     | 纯文本      | 自动章节识别并转为内部书本            |
+| `.html` / `.htm`           | 网页        | 转为内部书本                          |
+| `.pdf`                     | PDF         | 基于 pdf.js，固定版式，排版设置不可用 |
 
 ## 与原 Electron 版的差异
 
-| 项目 | Electron 版 | Tauri 版（本项目） |
-|---|---|---|
-| 桌面框架 | Electron | Tauri 2（Rust） |
-| 进程与权限 | 主进程 / 渲染进程 IPC | Rust 命令 + 事件 |
-| 文件读取 | Node fs | Rust 分片读取命令 |
-| 系统字体 | Electron / 系统 API | `font-enumeration` + 注册表 |
-| 打包 | electron-builder | Tauri CLI（NSIS / MSI） |
-| 新增格式 | — | `txt`、`html`、`pdf` |
+| 项目       | Electron 版           | Tauri 版（本项目）          |
+| ---------- | --------------------- | --------------------------- |
+| 桌面框架   | Electron              | Tauri 2（Rust）             |
+| 进程与权限 | 主进程 / 渲染进程 IPC | Rust 命令 + 事件            |
+| 文件读取   | Node fs               | Rust 分片读取命令           |
+| 系统字体   | Electron / 系统 API   | `font-enumeration` + 注册表 |
+| 打包       | electron-builder      | Tauri CLI（NSIS / MSI）     |
+| 新增格式   | —                     | `txt`、`html`、`pdf`        |
 
 ## 开发建议
 
