@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { AlignCenter, AlignLeft, AlignRight, Bold, Code2, Download, FileText, ImagePlus, Italic, Loader2, Save, Trash2, Underline, X } from 'lucide-vue-next'
-import { DEFAULT_EXPORT_OPTIONS, EXPORT_FORMATS, chapterSourceText, extractEditableDocument, exportBookText, importImageFile, isTxtSource, listChapterImageKeys, saveBackEpub, type EditableDocument, type EditableImage, type ExportFormat, type ExportOptions } from '../core/bookEdit'
+import { Bold, Code2, Download, FileText, ImagePlus, Italic, Loader2, Save, Trash2, Underline, X } from 'lucide-vue-next'
+import { DEFAULT_EXPORT_OPTIONS, EXPORT_FORMATS, chapterSourceText, extractEditableDocument, exportBookText, importImageFile, isTxtSource, listChapterImageKeys, saveBackEpub, type EditableChapter, type EditableDocument, type EditableImage, type ExportFormat, type ExportOptions } from '../core/bookEdit'
 
 const props = defineProps<{
   bookPath: string
@@ -25,6 +25,7 @@ const options = ref<ExportOptions>({ ...DEFAULT_EXPORT_OPTIONS })
 
 const imageUrls = shallowRef<Record<string, string>>({})
 const editorRef = ref<HTMLDivElement | null>(null)
+const listRef = ref<HTMLElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const replaceInputRef = ref<HTMLInputElement | null>(null)
 const pendingReplaceKey = ref('')
@@ -33,6 +34,30 @@ const sourceMode = ref(false)
 const sourceText = ref('')
 const dragIndex = ref(-1)
 const dragOverIndex = ref(-1)
+const dragOverAfter = ref(false)
+const dragPosX = ref(0)
+const dragPosY = ref(0)
+const dragOffsetX = ref(0)
+const dragOffsetY = ref(0)
+const dragGhostText = ref('')
+let suppressClick = false
+
+interface HistorySnapshot {
+  chapters: EditableChapter[]
+  chapterIndex: number
+}
+const undoStack: HistorySnapshot[] = []
+const redoStack: HistorySnapshot[] = []
+const canUndo = ref(false)
+const canRedo = ref(false)
+const HISTORY_LIMIT = 100
+
+const bodyHistory: string[] = []
+let bodyCursor = -1
+const canBodyUndo = ref(false)
+const canBodyRedo = ref(false)
+const BODY_REDO_LIMIT = 200
+let bodyRedoTimer: ReturnType<typeof setTimeout> | null = null
 
 const currentChapter = computed(() => doc.value?.chapters[chapterIndex.value] ?? null)
 const chapterCount = computed(() => doc.value?.chapters.length ?? 0)
@@ -89,19 +114,20 @@ async function load() {
     if (props.bookTitle) doc.value.title = props.bookTitle
     buildImageUrls(doc.value)
     if (doc.value.readOnlyReason) errorText.value = doc.value.readOnlyReason
-    await nextTick()
-    syncEditorContent()
   } catch (e) {
     errorText.value = `读取失败：${(e as Error)?.message ?? e}`
   } finally {
     loading.value = false
   }
+  await nextTick()
+  syncEditorContent()
 }
 
 function syncEditorContent() {
   const el = editorRef.value
   if (!el || !currentChapter.value) return
   el.innerHTML = hydrateImages(currentChapter.value.html || '')
+  resetBodyHistory()
 }
 
 function hydrateImages(html: string): string {
@@ -131,14 +157,96 @@ function dehydrateImages(): string {
 
 function onEditorInput() {
   if (!currentChapter.value || !editorRef.value) return
-  currentChapter.value.html = dehydrateImages()
+  const html = dehydrateImages()
+  currentChapter.value.html = html
   editVersion.value += 1
   dirty.value = true
+  scheduleBodyCommit(html)
+}
+
+function scheduleBodyCommit(html: string) {
+  if (bodyRedoTimer) clearTimeout(bodyRedoTimer)
+  const captured = html
+  bodyRedoTimer = setTimeout(() => {
+    bodyRedoTimer = null
+    commitBodyHistory(captured)
+  }, 600)
+}
+
+function flushBodyCommit() {
+  if (bodyRedoTimer) {
+    clearTimeout(bodyRedoTimer)
+    bodyRedoTimer = null
+    if (!sourceMode.value && currentChapter.value) {
+      const el = editorRef.value
+      const html = el ? dehydrateImages() : currentChapter.value.html
+      if (html) commitBodyHistory(html)
+    }
+  }
+}
+
+function resetBodyHistory() {
+  if (bodyRedoTimer) {
+    clearTimeout(bodyRedoTimer)
+    bodyRedoTimer = null
+  }
+  bodyHistory.length = 0
+  bodyHistory.push(currentChapter.value?.html ?? '')
+  bodyCursor = 0
+  syncBodyFlags()
+}
+
+function commitBodyHistory(html: string) {
+  const current = bodyHistory[bodyCursor]
+  if (html === current) return
+  if (bodyCursor < bodyHistory.length - 1) bodyHistory.splice(bodyCursor + 1)
+  bodyHistory.push(html)
+  if (bodyHistory.length > BODY_REDO_LIMIT) bodyHistory.shift()
+  bodyCursor = bodyHistory.length - 1
+  syncBodyFlags()
+}
+
+function syncBodyFlags() {
+  canBodyUndo.value = bodyCursor > 0
+  canBodyRedo.value = bodyCursor >= 0 && bodyCursor < bodyHistory.length - 1
+}
+
+function applyBodyHtml(html: string) {
+  if (!currentChapter.value) return
+  currentChapter.value.html = html
+  editVersion.value += 1
+  dirty.value = true
+  if (sourceMode.value) sourceText.value = formatSource(html)
+  else nextTick(() => {
+    const el = editorRef.value
+    if (el) el.innerHTML = hydrateImages(html)
+  })
+}
+
+function bodyUndo() {
+  flushBodyCommit()
+  if (bodyCursor <= 0) return
+  bodyCursor -= 1
+  const html = bodyHistory[bodyCursor]
+  if (html === undefined) return
+  applyBodyHtml(html)
+  syncBodyFlags()
+}
+
+function bodyRedo() {
+  flushBodyCommit()
+  if (bodyCursor >= bodyHistory.length - 1) return
+  bodyCursor += 1
+  const html = bodyHistory[bodyCursor]
+  if (html === undefined) return
+  applyBodyHtml(html)
+  syncBodyFlags()
 }
 
 function toggleSourceMode() {
   if (!currentChapter.value) return
   if (!sourceMode.value) {
+    flushBodyCommit()
     currentChapter.value.html = dehydrateImages()
     sourceText.value = formatSource(currentChapter.value.html)
     sourceMode.value = true
@@ -181,9 +289,21 @@ function setBlock(tag: 'h1' | 'h2' | 'h3' | 'p') {
   exec('formatBlock', tag)
 }
 
+let titleHistoryPending = false
+let titleHistoryTimer: ReturnType<typeof setTimeout> | null = null
+
 function onChapterTitleInput(e: Event) {
   const chapter = currentChapter.value
   if (!chapter) return
+  if (!titleHistoryPending) {
+    pushHistory()
+    titleHistoryPending = true
+  }
+  if (titleHistoryTimer) clearTimeout(titleHistoryTimer)
+  titleHistoryTimer = setTimeout(() => {
+    titleHistoryPending = false
+    titleHistoryTimer = null
+  }, 800)
   chapter.title = (e.target as HTMLInputElement).value
   dirty.value = true
 }
@@ -192,6 +312,20 @@ function setAlign(align: 'left' | 'center' | 'right') {
   exec('justifyLeft')
   if (align === 'center') exec('justifyCenter')
   else if (align === 'right') exec('justifyRight')
+}
+
+function onBlockSelect(e: Event) {
+  const el = e.target as HTMLSelectElement
+  const tag = el.value as 'h1' | 'h2' | 'h3' | 'p'
+  if (tag) setBlock(tag)
+  el.selectedIndex = 0
+}
+
+function onAlignSelect(e: Event) {
+  const el = e.target as HTMLSelectElement
+  const align = el.value as 'left' | 'center' | 'right'
+  if (align) setAlign(align)
+  el.selectedIndex = 0
 }
 
 function setFontSize(size: string) {
@@ -331,6 +465,10 @@ function removeSelectedImage() {
 }
 
 function selectChapter(index: number) {
+  if (suppressClick) {
+    suppressClick = false
+    return
+  }
   if (sourceMode.value) applySourceText()
   chapterIndex.value = index
   if (sourceMode.value) {
@@ -339,8 +477,6 @@ function selectChapter(index: number) {
     nextTick(syncEditorContent)
   }
 }
-
-const DRAG_MIME = 'application/x-le-chapter'
 
 function commitEditorIfActive() {
   if (!sourceMode.value && currentChapter.value) {
@@ -356,7 +492,8 @@ function deleteChapter(index: number) {
   const target = chapters[index]
   if (!target) return
   const name = target.title || `${index + 1}`
-  if (!window.confirm(`确定删除章节「${name}」吗？此操作不可撤销。`)) return
+  if (!window.confirm(`确定删除章节「${name}」吗？`)) return
+  pushHistory()
   chapters.splice(index, 1)
   normalizeLevels(chapters)
   if (chapterIndex.value > index) chapterIndex.value -= 1
@@ -373,6 +510,7 @@ function addChapter(afterIndex: number, asChild: boolean) {
   commitEditorIfActive()
   const baseLevel = chapters[afterIndex]?.level || 1
   const level = asChild ? Math.min(baseLevel + 1, 6) : baseLevel
+  pushHistory()
   chapters.splice(afterIndex + 1, 0, {
     title: '新章节',
     text: '',
@@ -392,7 +530,10 @@ function indentChapter(index: number, delta: number) {
   const chapters = doc.value?.chapters
   const chapter = chapters?.[index]
   if (!chapters || !chapter) return
-  chapter.level = Math.max(1, Math.min(chapter.level + delta, 6))
+  const next = Math.max(1, Math.min(chapter.level + delta, 6))
+  if (next === chapter.level) return
+  pushHistory()
+  chapter.level = next
   normalizeLevels(chapters)
   editVersion.value += 1
   dirty.value = true
@@ -407,58 +548,184 @@ function normalizeLevels(chapters: EditableDocument['chapters']): void {
   }
 }
 
-function onDragStart(index: number, e: DragEvent) {
-  dragIndex.value = index
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move'
-    e.dataTransfer.setData(DRAG_MIME, String(index))
-    e.dataTransfer.setData('text/plain', String(index))
-  }
+function snapshotChapters(chapters: EditableChapter[]): EditableChapter[] {
+  return chapters.map((c) => ({
+    title: c.title,
+    text: c.text,
+    html: c.html,
+    level: c.level,
+    isVolume: c.isVolume,
+    images: [...c.images],
+    section: c.section,
+    href: c.href,
+    sourceHref: c.sourceHref,
+    anchor: c.anchor,
+  }))
 }
 
-function onDragOver(index: number, e: DragEvent) {
-  e.preventDefault()
-  dragOverIndex.value = index
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+function syncHistoryFlags() {
+  canUndo.value = undoStack.length > 0
+  canRedo.value = redoStack.length > 0
 }
 
-function onDragLeave(index: number) {
-  if (dragOverIndex.value === index) dragOverIndex.value = -1
-}
-
-function onDrop(index: number, e: DragEvent) {
-  e.preventDefault()
+function pushHistory() {
   const chapters = doc.value?.chapters
-  const from = dragIndex.value
-  if (!chapters || from < 0 || from === index || !chapters[from]) {
-    dragIndex.value = -1
-    dragOverIndex.value = -1
-    return
-  }
+  if (!chapters) return
   commitEditorIfActive()
-  const [moved] = chapters.splice(from, 1)
-  if (!moved) {
-    dragIndex.value = -1
-    dragOverIndex.value = -1
-    return
-  }
-  const insertAt = index
-  chapters.splice(insertAt, 0, moved)
-  normalizeLevels(chapters)
-  if (chapterIndex.value === from) chapterIndex.value = insertAt
-  else if (from < chapterIndex.value && insertAt >= chapterIndex.value) chapterIndex.value -= 1
-  else if (from > chapterIndex.value && insertAt <= chapterIndex.value) chapterIndex.value += 1
-  dragIndex.value = -1
-  dragOverIndex.value = -1
+  undoStack.push({ chapters: snapshotChapters(chapters), chapterIndex: chapterIndex.value })
+  if (undoStack.length > HISTORY_LIMIT) undoStack.shift()
+  redoStack.length = 0
+  syncHistoryFlags()
+}
+
+function restoreSnapshot(snapshot: HistorySnapshot) {
+  const current = doc.value
+  if (!current) return
+  const chapters = snapshotChapters(snapshot.chapters)
+  doc.value = { ...current, chapters }
+  chapterIndex.value = Math.max(0, Math.min(snapshot.chapterIndex, chapters.length - 1))
   editVersion.value += 1
   dirty.value = true
   if (sourceMode.value) sourceText.value = formatSource(currentChapter.value?.html || '')
   else nextTick(syncEditorContent)
 }
 
-function onDragEnd() {
-  dragIndex.value = -1
-  dragOverIndex.value = -1
+function undo() {
+  if (!undoStack.length) return
+  const current = doc.value
+  if (!current) return
+  commitEditorIfActive()
+  redoStack.push({ chapters: snapshotChapters(current.chapters), chapterIndex: chapterIndex.value })
+  const snapshot = undoStack.pop()!
+  restoreSnapshot(snapshot)
+  syncHistoryFlags()
+}
+
+function redo() {
+  if (!redoStack.length) return
+  const current = doc.value
+  if (!current) return
+  commitEditorIfActive()
+  undoStack.push({ chapters: snapshotChapters(current.chapters), chapterIndex: chapterIndex.value })
+  const snapshot = redoStack.pop()!
+  restoreSnapshot(snapshot)
+  syncHistoryFlags()
+}
+
+function onRowPointerDown(index: number, e: PointerEvent) {
+  if (e.button !== 0) return
+  const row = (e.currentTarget as HTMLElement | null)
+  if (!row) return
+  const startY = e.clientY
+  const startX = e.clientX
+  let active = false
+  const target = e.target as Element | null
+  const fromHandle = !!target?.closest('.chapter-drag')
+
+  const cleanup = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onCancel)
+  }
+
+  const onMove = (ev: PointerEvent) => {
+    if (!active) {
+      if (Math.abs(ev.clientY - startY) < 4 && Math.abs(ev.clientX - startX) < 4) return
+      if (!fromHandle && Math.abs(ev.clientY - startY) < 8) return
+      active = true
+      dragIndex.value = index
+      dragGhostText.value = row.querySelector('.chapter-name')?.textContent || `第 ${index + 1} 章`
+      const rect = row.getBoundingClientRect()
+      dragOffsetY.value = startY - rect.top
+      dragOffsetX.value = startX - rect.left
+    }
+    dragPosX.value = ev.clientX
+    dragPosY.value = ev.clientY
+    computeDropTarget(ev.clientX, ev.clientY)
+  }
+
+  const onUp = () => {
+    cleanup()
+    if (active) {
+      suppressClick = true
+      applyReorder(index, dragOverIndex.value, dragOverAfter.value)
+    }
+    dragIndex.value = -1
+    dragOverIndex.value = -1
+    dragOverAfter.value = false
+    dragGhostText.value = ''
+    active = false
+  }
+
+  const onCancel = () => {
+    cleanup()
+    dragIndex.value = -1
+    dragOverIndex.value = -1
+    dragOverAfter.value = false
+    dragGhostText.value = ''
+    active = false
+  }
+
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onCancel)
+}
+
+function computeDropTarget(_clientX: number, clientY: number) {
+  const list = listRef.value
+  if (!list) {
+    dragOverIndex.value = -1
+    dragOverAfter.value = false
+    return
+  }
+  const listRect = list.getBoundingClientRect()
+  const rows = Array.from(list.querySelectorAll('.chapter-row')) as HTMLElement[]
+  if (!rows.length) {
+    dragOverIndex.value = -1
+    dragOverAfter.value = false
+    return
+  }
+  if (clientY < listRect.top) {
+    dragOverIndex.value = 0
+    dragOverAfter.value = false
+    return
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const rect = rows[i]!.getBoundingClientRect()
+    if (clientY < rect.top + rect.height / 2) {
+      dragOverIndex.value = i
+      dragOverAfter.value = false
+      return
+    }
+    if (clientY >= rect.top + rect.height / 2 && clientY <= rect.bottom) {
+      dragOverIndex.value = i
+      dragOverAfter.value = true
+      return
+    }
+  }
+  dragOverIndex.value = rows.length - 1
+  dragOverAfter.value = true
+}
+
+function applyReorder(from: number, index: number, after: boolean) {
+  const chapters = doc.value?.chapters
+  if (!chapters || from < 0 || !chapters[from] || index < 0) return
+  let insertAt = after ? index + 1 : index
+  if (from < insertAt) insertAt -= 1
+  if (insertAt === from) return
+  commitEditorIfActive()
+  pushHistory()
+  const [moved] = chapters.splice(from, 1)
+  if (!moved) return
+  chapters.splice(insertAt, 0, moved)
+  normalizeLevels(chapters)
+  if (chapterIndex.value === from) chapterIndex.value = insertAt
+  else if (from < chapterIndex.value && insertAt >= chapterIndex.value) chapterIndex.value -= 1
+  else if (from > chapterIndex.value && insertAt <= chapterIndex.value) chapterIndex.value += 1
+  editVersion.value += 1
+  dirty.value = true
+  if (sourceMode.value) sourceText.value = formatSource(currentChapter.value?.html || '')
+  else nextTick(syncEditorContent)
 }
 
 watch(doc, () => {
@@ -482,6 +749,10 @@ async function doExport() {
 
 async function doSave() {
   if (!doc.value || saving.value || !canSaveBack.value) return
+  const message = isTxtSource(props.bookPath)
+    ? '确定保存吗？将覆盖该 TXT 转换出的 EPUB 缓存文件（原 TXT 文件不变）。'
+    : '确定保存吗？此操作会直接覆盖原书籍文件，原有的旧文档将无法恢复。'
+  if (!window.confirm(message)) return
   saving.value = true
   errorText.value = ''
   try {
@@ -500,20 +771,63 @@ function requestClose() {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+  const ctrl = e.ctrlKey || e.metaKey
+  if (ctrl && e.key.toLowerCase() === 's') {
     e.preventDefault()
     void doSave()
     return
+  }
+  if (ctrl && !e.altKey) {
+    const key = e.key.toLowerCase()
+    const target = e.target as Element | null
+    const inRichEditor = !sourceMode.value && !!editorRef.value && !!target && editorRef.value.contains(target)
+    const isUndo = key === 'z' && !e.shiftKey
+    const isRedo = key === 'y' || (key === 'z' && e.shiftKey)
+
+    if (inRichEditor) {
+      if (isUndo) {
+        if (canBodyUndo.value) {
+          e.preventDefault()
+          bodyUndo()
+        }
+        return
+      }
+      if (isRedo) {
+        if (canBodyRedo.value) {
+          e.preventDefault()
+          bodyRedo()
+        }
+        return
+      }
+    }
+
+    if (isUndo) {
+      if (undoStack.length) {
+        e.preventDefault()
+        undo()
+      }
+      return
+    }
+    if (isRedo) {
+      if (redoStack.length) {
+        e.preventDefault()
+        redo()
+      }
+      return
+    }
   }
   if (e.key === 'Escape') requestClose()
 }
 
 onMounted(() => {
   void load()
+  syncHistoryFlags()
   window.addEventListener('keydown', onKeydown)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  if (titleHistoryTimer) clearTimeout(titleHistoryTimer)
+  if (bodyRedoTimer) clearTimeout(bodyRedoTimer)
   Object.values(imageUrls.value).forEach((url) => URL.revokeObjectURL(url))
 })
 </script>
@@ -543,26 +857,27 @@ onBeforeUnmount(() => {
 
       <template v-else>
         <div class="edit-body">
-          <aside class="chapter-list">
+          <aside ref="listRef" class="chapter-list">
             <div class="meta-stats">{{ chapterCount }} 章 · {{ totalChars }} 字 · {{ totalImages }} 图</div>
-            <div class="chapter-hint">可拖动排序；⇥/⇤ 调整层级</div>
+            <div class="chapter-hint">
+              <span>拖动 ⠿ 或章名排序；⇥/⇤ 调整层级</span>
+              <span class="history-ops">
+                <button class="op-btn" title="撤销 (Ctrl+Z)" aria-label="撤销" :disabled="!canUndo" @click="undo()">↶</button>
+                <button class="op-btn" title="重做 (Ctrl+Y)" aria-label="重做" :disabled="!canRedo" @click="redo()">↷</button>
+              </span>
+            </div>
             <div
               v-for="(chapter, index) in doc?.chapters"
               :key="index"
               class="chapter-row"
-              :class="{ dragging: dragIndex === index, 'drop-target': dragOverIndex === index && dragIndex !== index }"
-              draggable="true"
-              @dragstart="onDragStart(index, $event)"
-              @dragover="onDragOver(index, $event)"
-              @dragleave="onDragLeave(index)"
-              @drop="onDrop(index, $event)"
-              @dragend="onDragEnd"
+              :class="{ dragging: dragIndex === index, 'drop-before': dragOverIndex === index && dragIndex !== index && !dragOverAfter, 'drop-after': dragOverIndex === index && dragIndex !== index && dragOverAfter }"
+              @pointerdown="onRowPointerDown(index, $event)"
             >
-              <button class="chapter-item" :class="{ active: index === chapterIndex }" :style="{ paddingLeft: `${6 + (chapter.level - 1) * 14}px` }" @click="selectChapter(index)">
+              <div class="chapter-item" :class="{ active: index === chapterIndex }" :style="{ paddingLeft: `${6 + (chapter.level - 1) * 14}px` }" @click="selectChapter(index)">
                 <span class="chapter-drag" title="拖动排序">⠿</span>
                 <span class="chapter-no">{{ index + 1 }}</span>
                 <span class="chapter-name">{{ chapter.title || '(无标题)' }}</span>
-              </button>
+              </div>
               <div class="chapter-ops">
                 <button class="op-btn" title="提升层级" :disabled="chapter.level <= 1" @click="indentChapter(index, -1)">⇤</button>
                 <button class="op-btn" title="降低层级" :disabled="chapter.level >= 6" @click="indentChapter(index, 1)">⇥</button>
@@ -571,10 +886,18 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </aside>
+          <div v-if="dragIndex >= 0" class="drag-ghost" :style="{ left: `${dragPosX - dragOffsetX}px`, top: `${dragPosY - dragOffsetY}px` }">
+            <span class="chapter-drag">⠿</span>
+            <span class="drag-ghost-name">{{ dragGhostText }}</span>
+          </div>
           <div class="editor">
             <input class="chapter-title-input" :value="currentChapter?.title" placeholder="章节标题" @input="onChapterTitleInput($event)" />
 
             <div class="rte-toolbar">
+              <div class="rte-group rte-undo">
+                <button class="rte-btn rte-arrow" title="撤销正文 (Ctrl+Z)" :disabled="!canBodyUndo || sourceMode" @mousedown.prevent @click="bodyUndo()">↶</button>
+                <button class="rte-btn rte-arrow" title="重做正文 (Ctrl+Y)" :disabled="!canBodyRedo || sourceMode" @mousedown.prevent @click="bodyRedo()">↷</button>
+              </div>
               <div class="rte-group">
                 <button class="rte-btn" title="加粗" @mousedown.prevent @click="exec('bold')"><Bold :size="15" /></button>
                 <button class="rte-btn" title="斜体" @mousedown.prevent @click="exec('italic')"><Italic :size="15" /></button>
@@ -582,15 +905,19 @@ onBeforeUnmount(() => {
                 <button class="rte-btn" title="删除线" @mousedown.prevent @click="exec('strikeThrough')"><span class="rte-strike">S</span></button>
               </div>
               <div class="rte-group">
-                <button class="rte-btn" title="标题一" @mousedown.prevent @click="setBlock('h1')">H1</button>
-                <button class="rte-btn" title="标题二" @mousedown.prevent @click="setBlock('h2')">H2</button>
-                <button class="rte-btn" title="标题三" @mousedown.prevent @click="setBlock('h3')">H3</button>
-                <button class="rte-btn" title="正文段落" @mousedown.prevent @click="setBlock('p')">P</button>
-              </div>
-              <div class="rte-group">
-                <button class="rte-btn" title="左对齐" @mousedown.prevent @click="setAlign('left')"><AlignLeft :size="15" /></button>
-                <button class="rte-btn" title="居中" @mousedown.prevent @click="setAlign('center')"><AlignCenter :size="15" /></button>
-                <button class="rte-btn" title="右对齐" @mousedown.prevent @click="setAlign('right')"><AlignRight :size="15" /></button>
+                <select class="rte-select" title="段落样式" @change="onBlockSelect($event)">
+                  <option value="" selected disabled>样式</option>
+                  <option value="h1">标题 H1</option>
+                  <option value="h2">标题 H2</option>
+                  <option value="h3">标题 H3</option>
+                  <option value="p">正文段落</option>
+                </select>
+                <select class="rte-select" title="对齐方式" @change="onAlignSelect($event)">
+                  <option value="" selected disabled>对齐</option>
+                  <option value="left">左对齐</option>
+                  <option value="center">居中</option>
+                  <option value="right">右对齐</option>
+                </select>
               </div>
               <div class="rte-group">
                 <select class="rte-select" title="字号" @change="setFontSize(($event.target as HTMLSelectElement).value)">
@@ -827,6 +1154,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   width: 100%;
+  box-sizing: border-box;
   padding: 5px 6px;
   border: none;
   border-radius: 6px;
@@ -835,6 +1163,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: #3a3a3a;
   cursor: pointer;
+  user-select: none;
 }
 .chapter-item:hover {
   background: rgba(47, 111, 235, 0.08);
@@ -846,12 +1175,44 @@ onBeforeUnmount(() => {
 .chapter-row {
   position: relative;
   border-radius: 6px;
+  touch-action: none;
 }
 .chapter-row.dragging {
   opacity: 0.45;
 }
-.chapter-row.drop-target {
+.chapter-row.drop-before {
   box-shadow: inset 0 2px 0 #2f6feb;
+}
+.chapter-row.drop-after {
+  box-shadow: inset 0 -2px 0 #2f6feb;
+}
+.chapter-drag {
+  cursor: grab;
+  color: #9a9a9a;
+}
+.drag-ghost {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 210px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(47, 111, 235, 0.92);
+  color: #fff;
+  font-size: 12px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  opacity: 0.95;
+}
+.drag-ghost .chapter-drag {
+  color: rgba(255, 255, 255, 0.7);
+}
+.drag-ghost-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .chapter-ops {
   display: none;
@@ -898,6 +1259,14 @@ onBeforeUnmount(() => {
   padding: 0 6px 6px;
   font-size: 10.5px;
   color: #a9a9a9;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.history-ops {
+  display: inline-flex;
+  gap: 4px;
 }
 .chapter-no {
   flex: 0 0 auto;
@@ -1039,8 +1408,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 4px;
+  padding: 5px 6px;
   border: 1px solid #dcd7c9;
   border-radius: 8px;
   background: #f7f6f1;
@@ -1048,21 +1417,31 @@ onBeforeUnmount(() => {
 .rte-group {
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding-right: 6px;
-  margin-right: 2px;
+  gap: 2px;
+  padding-right: 4px;
+  margin-right: 0;
   border-right: 1px solid rgba(0, 0, 0, 0.08);
 }
 .rte-group:last-child {
   border-right: none;
 }
+.rte-group.rte-undo {
+  gap: 1px;
+  padding-right: 4px;
+  margin-right: 0;
+}
+.rte-btn.rte-arrow {
+  min-width: 22px;
+  padding: 0 2px;
+  font-size: 14px;
+}
 .rte-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-width: 28px;
-  height: 28px;
-  padding: 0 6px;
+  gap: 3px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
@@ -1093,8 +1472,9 @@ onBeforeUnmount(() => {
   text-decoration: line-through;
 }
 .rte-select {
-  height: 28px;
-  padding: 0 4px;
+  height: 26px;
+  max-width: 92px;
+  padding: 0 2px;
   border: 1px solid #d4d0c4;
   border-radius: 6px;
   background: #fff;
@@ -1102,8 +1482,8 @@ onBeforeUnmount(() => {
   color: #444;
 }
 .rte-color {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 1px solid #d4d0c4;
   border-radius: 6px;
