@@ -1,10 +1,12 @@
 # <div align='center'><img src="https://github.com/laowus/Less-Reader/blob/main/public/icon.png" width="100" height="100"><br/>简书 Less Reader</div>
 
-一款基于 **Tauri 2 + Vue 3 + TypeScript** 开发的电子书阅读器。
+一款基于 **Tauri 2 + Vue 3 + TypeScript** 开发的电子书阅读器，同时支持**编辑电子书文件**。
 
 > 本项目由 Electron 版 [Less-Reader](https://github.com/laowus/Less-Reader) 迁移重构而来，现已使用 Tauri 2（Rust）作为桌面框架。
 
 支持格式：`epub`、`mobi`、`azw`、`azw3`、`fb2`、`fbz`、`cbz`、`txt`、`html`/`htm`、`pdf`。
+
+**编辑功能**：可将电子书导入后编辑其目录与正文内容，支持新增 / 删除 / 重命名 / 升降层级 / 拖动排序章节，正文富文本编辑（格式、对齐、字号、颜色、插图），修改后可重新打包保存为 EPUB，或导出为 TXT / EPUB 另存新文件。详见下文「编辑与导出」。
 
 ## 界面预览
 
