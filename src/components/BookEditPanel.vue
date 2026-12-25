@@ -2,12 +2,17 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Bold, Code2, Download, FileText, ImagePlus, Italic, Loader2, Save, Trash2, Underline, X } from 'lucide-vue-next'
 import { DEFAULT_EXPORT_OPTIONS, EXPORT_FORMATS, chapterSourceText, extractEditableDocument, exportBookText, importImageFile, isTxtSource, listChapterImageKeys, saveBackEpub, type EditableChapter, type EditableDocument, type EditableImage, type ExportFormat, type ExportOptions } from '../core/bookEdit'
+import { ensureBookCache } from '../core/bookCache'
+import { broadcastBookUpdated, readStoredBookId } from '../core/windows'
 
 const props = defineProps<{
   bookPath: string
   bookTitle?: string
+  bookId?: string
   embedded?: boolean
 }>()
+
+const cachePath = ref<string | null>(null)
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -64,14 +69,15 @@ const chapterCount = computed(() => doc.value?.chapters.length ?? 0)
 const editable = computed(() => !!doc.value && doc.value.chapters.length > 0)
 const canSaveBack = computed(() => {
   if (!props.bookPath) return false
+  if (cachePath.value) return true
   if (isTxtSource(props.bookPath)) return true
   return /\.epub$/i.test(props.bookPath)
 })
 const saveHint = computed(() => {
   if (!props.bookPath) return ''
-  if (isTxtSource(props.bookPath)) return '保存将覆盖该 TXT 转换出的 EPUB 缓存，原 TXT 文件不变'
+  if (cachePath.value) return '保存只写入书籍缓存副本，原文件保持不变，阅读端会自动刷新'
   if (!canSaveBack.value) return '该格式不支持原地保存，请使用「导出」另存为 EPUB / TXT'
-  return '保存将直接覆盖原书籍文件'
+  return '保存将写入书籍副本文件，原文件保持不变'
 })
 const totalChars = computed(() => {
   editVersion.value
@@ -110,7 +116,10 @@ async function load() {
   doc.value = null
   chapterIndex.value = 0
   try {
-    doc.value = await extractEditableDocument(props.bookPath)
+    const cacheKey = props.bookId || readStoredBookId(props.bookPath)
+    cachePath.value = cacheKey ? await ensureBookCache(props.bookPath, cacheKey) : null
+    const readPath = cachePath.value ?? props.bookPath
+    doc.value = await extractEditableDocument(readPath)
     if (props.bookTitle) doc.value.title = props.bookTitle
     buildImageUrls(doc.value)
     if (doc.value.readOnlyReason) errorText.value = doc.value.readOnlyReason
@@ -737,7 +746,7 @@ async function doExport() {
   exporting.value = true
   errorText.value = ''
   try {
-    const derived = isTxtSource(props.bookPath) && exportFormat.value === 'epub' ? props.bookPath : undefined
+    const derived = cachePath.value ?? (isTxtSource(props.bookPath) && exportFormat.value === 'epub' ? props.bookPath : undefined)
     await exportBookText(doc.value, options.value, exportFormat.value, derived)
     emit('close')
   } catch (e) {
@@ -749,15 +758,17 @@ async function doExport() {
 
 async function doSave() {
   if (!doc.value || saving.value || !canSaveBack.value) return
-  const message = isTxtSource(props.bookPath)
-    ? '确定保存吗？将覆盖该 TXT 转换出的 EPUB 缓存文件（原 TXT 文件不变）。'
-    : '确定保存吗？此操作会直接覆盖原书籍文件，原有的旧文档将无法恢复。'
+  const message = cachePath.value
+    ? '确定保存吗？将写入书籍的缓存副本（阅读端会同步刷新），原文件保持不变。'
+    : '确定保存吗？此操作会写入书籍副本文件，原文件保持不变。'
   if (!window.confirm(message)) return
   saving.value = true
   errorText.value = ''
   try {
-    await saveBackEpub(doc.value, options.value, props.bookPath)
+    await saveBackEpub(doc.value, options.value, cachePath.value ?? props.bookPath)
     dirty.value = false
+    const key = props.bookId || readStoredBookId(props.bookPath)
+    if (key) await broadcastBookUpdated(key, props.bookPath)
   } catch (e) {
     errorText.value = `保存失败：${(e as Error)?.message ?? e}`
   } finally {

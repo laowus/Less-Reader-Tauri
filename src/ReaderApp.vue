@@ -29,8 +29,8 @@ import { rendererDocuments } from './core/reader'
 import { useReaderTheme } from './core/useReaderTheme'
 import { useReaderFonts } from './core/useReaderFonts'
 import { touchBook, setBookCover, setBookProgress, setBookMeta } from './core/useLibrary'
-import { bookInfo, chapterLabel, closeBook, copyCfiOfSelection, error, goToFraction, goToHref, loading, openBook, percentLabel, pdfMode, progress, tocEntries, activeTocKey, refreshActiveToc, turnPage, viewRef, goToSection, hasNextSection, hasPrevSection, pagePair, clearHighlight } from './core/useReader'
-import { buildWindowToken, destroyCurrentWindow, readerBookParams } from './core/windows'
+import { bookInfo, chapterLabel, closeBook, copyCfiOfSelection, error, goToFraction, goToHref, loading, openBook, percentLabel, pdfMode, progress, tocEntries, activeTocKey, refreshActiveToc, turnPage, viewRef, goToSection, hasNextSection, hasPrevSection, pagePair, clearHighlight, rebuildAndReloadCurrentBook, setActiveBookId } from './core/useReader'
+import { buildWindowToken, destroyCurrentWindow, listenBookUpdated, readerBookParams } from './core/windows'
 
 // ============================ 窗口参数与标识 ============================
 // 从窗口 URL / label 中解析出要打开的书籍路径与 id，并生成本窗口的状态令牌。
@@ -38,6 +38,7 @@ const params = readerBookParams()
 const bookPath = params?.path ?? ''
 const bookId = params?.id ?? ''
 const token = buildWindowToken('reader-state')
+setActiveBookId(bookId)
 
 // ============================ 基础 UI 状态 ============================
 // 渲染宿主（书籍内容会挂载到这里）、侧栏开关、CFI 复制提示气泡。
@@ -391,7 +392,7 @@ async function loadBook() {
   if (!host.value) await nextTick()
   if (!host.value) return
   const loc = readSavedLocation(bookId)
-  const ok = await openBook(bookPath, host.value, loc, token)
+  const ok = await openBook(bookPath, host.value, loc, token, bookId)
   if (ok) {
     savingId = bookId
     touchBook(bookId)
@@ -570,6 +571,9 @@ let tocTicker: ReturnType<typeof setInterval> | null = null
 // Tauri“关闭窗口请求”的取消监听函数。
 let unlistenClose: (() => void) | null = null
 
+// “书籍内容已更新”事件的取消监听函数（编辑器保存后触发重新加载）。
+let unlistenBookUpdated: (() => void) | null = null
+
 // ============================ 生命周期：挂载即开始监听与加载，卸载时清理全部资源 ============================
 onMounted(() => {
   // 键盘：全局快捷键（翻页 / Esc 关侧栏）。
@@ -609,6 +613,14 @@ onMounted(() => {
   // 加载系统可用的 TTS 发音人列表。
   loadSystemVoices()
 
+  // 订阅“书籍内容已更新”：编辑器保存后重建缓存副本并重新加载当前书。
+  void listenBookUpdated((payload) => {
+    if (!bookId || payload.id !== bookId) return
+    void rebuildAndReloadCurrentBook()
+  }).then((un) => {
+    unlistenBookUpdated = un
+  })
+
   // 读取窗口参数对应的书籍并打开（异步，不阻塞挂载流程）。
   void loadBook()
 })
@@ -624,6 +636,10 @@ onBeforeUnmount(() => {
   // 取消 Tauri 关闭请求的订阅并清空引用。
   unlistenClose?.()
   unlistenClose = null
+
+  // 取消“书籍内容已更新”订阅。
+  unlistenBookUpdated?.()
+  unlistenBookUpdated = null
 
   // 卸载前最后一次保存阅读位置到 localStorage。
   saveCurrentLocation()

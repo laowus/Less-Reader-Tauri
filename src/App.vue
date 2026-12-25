@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import LibraryView from "./components/LibraryView.vue";
-import { addBooks, enrichBookMeta, enrichMissingMeta, listenFileDrop, reloadBooks, stopListenFileDrop, type BookItem } from "./core/useLibrary";
+import { addBooks, enrichBookMeta, enrichMissingMeta, listenFileDrop, prepareMissingCache, reloadBooks, stopListenFileDrop, type BookItem } from "./core/useLibrary";
 import { chooseBookFiles } from "./core/reader";
 import { openEditorWindow, openReaderWindow } from "./core/windows";
 
@@ -32,6 +32,7 @@ let unlistenFocus: (() => void) | null = null;
 
 onMounted(() => {
   enrichMissingMeta();
+  prepareMissingCache();
   void listenFileDrop((paths) => {
     const added = addBooks(paths);
     parseMetaInBackground(added);

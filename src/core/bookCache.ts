@@ -1,0 +1,121 @@
+import { invoke } from '@tauri-apps/api/core'
+import { openPath } from '@tauri-apps/plugin-opener'
+import { openEpubInTauri, releaseOpenedFile } from './reader'
+import { makeTxtEpubFile } from './txt'
+
+export const CACHEABLE_EXT = ['txt', 'epub', 'mobi', 'azw', 'azw3', 'fb2', 'fbz', 'cbz']
+
+export function isCacheablePath(path: string): boolean {
+  const name = path.split(/[\\/]/).pop() ?? path
+  const i = name.lastIndexOf('.')
+  if (i < 0) return false
+  return CACHEABLE_EXT.includes(name.slice(i + 1).toLowerCase())
+}
+
+function baseNameOf(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
+function stemOf(name: string): string {
+  return name.replace(/\.[^.]+$/, '')
+}
+
+async function writeCache(source: string, key: string, bytes: Uint8Array): Promise<string | null> {
+  try {
+    return (await invoke<string>('import_book', { source, key, bytes })) || null
+  } catch {
+    return null
+  }
+}
+
+export async function existingBookCache(key: string): Promise<string | null> {
+  try {
+    return (await invoke<string | null>('book_cache_of', { key })) ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function dropBookCache(key: string): Promise<void> {
+  try {
+    await invoke("remove_book_cache", { key });
+  } catch {
+    /* 清理失败时忽略 */
+  }
+}
+
+export async function openBooksCacheDir(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await invoke("open_books_cache_dir");
+    return { ok: true };
+  } catch (e) {
+    const message = String(e ?? "");
+    try {
+      const dir = await invoke<string>("books_cache_dir");
+      await openPath(dir);
+      return { ok: true };
+    } catch (e2) {
+      const fallback = String(e2 ?? "");
+      return { ok: false, error: fallback || message || "打开缓存目录失败" };
+    }
+  }
+}
+
+async function readOriginalBytes(source: string): Promise<Uint8Array | null> {
+  const token = `cache-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    const file = await openEpubInTauri(source, token)
+    return new Uint8Array(await file.arrayBuffer())
+  } catch {
+    return null
+  } finally {
+    void releaseOpenedFile(token)
+  }
+}
+
+export function cacheKeyOf(path: string, id: string): string {
+  return id ? `${id}-${stemOf(baseNameOf(path))}` : stemOf(baseNameOf(path))
+}
+
+const building = new Map<string, Promise<string | null>>()
+
+async function buildCache(source: string, key: string): Promise<string | null> {
+  const bytes = await readOriginalBytes(source)
+  if (!bytes) {
+    try {
+      return await invoke<string>('import_book', { source, key })
+    } catch {
+      return null
+    }
+  }
+  if (/\.txt$/i.test(source)) {
+    try {
+      const file = new File([bytes as BlobPart], baseNameOf(source), { type: 'text/plain' })
+      const epub = await makeTxtEpubFile(file, baseNameOf(source))
+      const converted = new Uint8Array(await epub.arrayBuffer())
+      return await writeCache(source, key, converted)
+    } catch {
+      return null
+    }
+  }
+  return await writeCache(source, key, bytes)
+}
+
+export async function ensureBookCache(source: string, key: string): Promise<string | null> {
+  if (!source || !key) return null
+  const cached = await existingBookCache(key)
+  if (cached) return cached
+  const running = building.get(key)
+  if (running) return running
+  const task = buildCache(source, key).finally(() => {
+    building.delete(key)
+  })
+  building.set(key, task)
+  return task
+}
+
+export async function rebuildBookCache(source: string, key: string): Promise<string | null> {
+  if (!source || !key) return null
+  await dropBookCache(key)
+  return ensureBookCache(source, key)
+}

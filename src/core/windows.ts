@@ -1,7 +1,27 @@
 import { getAllWebviewWindows, WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 const pendingLabels = new Set<string>();
+
+const BOOK_ID_KEY = "hreader:book-id:";
+
+function storeBookId(key: string, id: string) {
+  if (!key || !id) return;
+  try {
+    localStorage.setItem(BOOK_ID_KEY + readerKeyOf(key), id);
+  } catch {
+    /* 存储失败时忽略 */
+  }
+}
+
+export function readStoredBookId(key: string): string {
+  try {
+    return localStorage.getItem(BOOK_ID_KEY + readerKeyOf(key)) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 export function readerKeyOf(path: string): string {
   return path.replace(/\\/g, "/").toLowerCase();
@@ -20,6 +40,7 @@ async function reserveWindowLabel(prefix: string): Promise<string> {
 
 export async function openReaderWindow(path: string, id: string, title?: string): Promise<void> {
   const label = await reserveWindowLabel("reader");
+  storeBookId(path, id);
   const params = new URLSearchParams();
   params.set("book", path);
   params.set("id", id);
@@ -61,13 +82,13 @@ export function readerBookParams(): { path: string; id: string } | null {
   }
 }
 
-export function editorBookParams(): { path: string; title: string } | null {
+export function editorBookParams(): { path: string; title: string; id: string } | null {
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get("mode") !== "editor") return null;
     const path = params.get("book");
     if (!path) return null;
-    return { path, title: params.get("title") ?? "" };
+    return { path, title: params.get("title") ?? "", id: params.get("id") ?? "" };
   } catch {
     return null;
   }
@@ -75,6 +96,7 @@ export function editorBookParams(): { path: string; title: string } | null {
 
 export async function openEditorWindow(path: string, id: string, title?: string): Promise<void> {
   const label = await reserveWindowLabel("editor");
+  storeBookId(path, id);
   const params = new URLSearchParams();
   params.set("mode", "editor");
   params.set("book", path);
@@ -119,4 +141,32 @@ export async function destroyCurrentWindow(): Promise<void> {
 
 export function buildWindowToken(label: string): string {
   return `${label}-${Date.now().toString(36)}`;
+}
+
+export const BOOK_UPDATED_EVENT = "hreader:book-updated";
+
+export interface BookUpdatedPayload {
+  id: string;
+  path: string;
+}
+
+export async function broadcastBookUpdated(id: string, path: string): Promise<void> {
+  try {
+    await emit(BOOK_UPDATED_EVENT, { id, path } satisfies BookUpdatedPayload);
+  } catch {
+    /* 广播失败时忽略 */
+  }
+}
+
+export async function listenBookUpdated(
+  handler: (payload: BookUpdatedPayload) => void,
+): Promise<() => void> {
+  try {
+    const un = await listen<BookUpdatedPayload>(BOOK_UPDATED_EVENT, (event) => {
+      if (event.payload) handler(event.payload);
+    });
+    return un;
+  } catch {
+    return () => undefined;
+  }
 }

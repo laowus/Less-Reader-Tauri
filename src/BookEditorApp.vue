@@ -8,6 +8,7 @@ import { destroyCurrentWindow, editorBookParams } from './core/windows'
 
 const params = editorBookParams()
 const bookPath = params?.path ?? ''
+const bookId = params?.id ?? ''
 const bookTitle = ref(params?.title ?? '')
 
 const editorWindow = getCurrentWindow()
@@ -53,7 +54,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <WindowControls class="no-drag" inline />
     </header>
     <main class="editor-main">
-      <BookEditPanel :book-path="bookPath" :book-title="bookTitle" embedded @close="closeWindow" />
+      <BookEditPanel :book-path="bookPath" :book-title="bookTitle" :book-id="bookId" embedded @close="closeWindow" />
     </main>
   </div>
 </template>
