@@ -121,11 +121,84 @@ fn safe_key(key: &str, fallback: &str) -> String {
     }
 }
 
-fn book_cache_path(app: &tauri::AppHandle, key: &str) -> Result<std::path::PathBuf, String> {
+fn cache_ext(ext: Option<&str>) -> String {
+    let raw = ext.unwrap_or("").trim().trim_start_matches('.');
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    if cleaned.is_empty() {
+        "epub".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn book_cache_dir_of(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = current_books_cache_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("{}.epub", safe_key(key, "book"));
+    Ok(dir)
+}
+
+fn book_cache_path(
+    app: &tauri::AppHandle,
+    key: &str,
+    ext: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let dir = book_cache_dir_of(app)?;
+    let name = format!("{}.{}", safe_key(key, "book"), cache_ext(ext));
     Ok(dir.join(name))
+}
+
+fn find_book_cache(
+    app: &tauri::AppHandle,
+    key: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let dir = book_cache_dir_of(app)?;
+    let base = safe_key(key, "book");
+    let prefix = format!("{}.", base);
+    let mut fallback: Option<std::path::PathBuf> = None;
+    let mut epub: Option<std::path::PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == base {
+                if fallback.is_none() {
+                    fallback = Some(path.clone());
+                }
+                continue;
+            }
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .unwrap_or_default();
+            if ext == "epub" {
+                if epub.is_none() {
+                    epub = Some(path.clone());
+                }
+            } else if fallback.is_none() {
+                fallback = Some(path.clone());
+            }
+        }
+    }
+    let chosen = epub.or(fallback);
+    if let Some(path) = chosen {
+        if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn default_books_cache_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -167,17 +240,7 @@ fn write_books_cache_dir_config(app: &tauri::AppHandle, dir: &std::path::Path) -
     std::fs::write(&config, dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())
 }
 
-fn rebase_cache_file_name(path: &std::path::Path) -> String {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("book");
-    if name.to_lowercase().ends_with(".epub") {
-        name.to_string()
-    } else {
-        format!("{}.epub", name)
-    }
-}
+
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,7 +291,11 @@ fn set_books_cache_dir(
                     if !path.is_file() {
                         continue;
                     }
-                    let name = rebase_cache_file_name(&path);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("book")
+                        .to_string();
                     let dest = target.join(name);
                     if dest.exists() || path == dest {
                         skipped += 1;
@@ -268,9 +335,11 @@ fn import_book(
     app: tauri::AppHandle,
     source: String,
     key: String,
+    ext: Option<String>,
     bytes: Option<Vec<u8>>,
 ) -> Result<String, String> {
-    let target = book_cache_path(&app, &key)?;
+    let ext_ref = ext.as_deref();
+    let target = book_cache_path(&app, &key, ext_ref)?;
     match bytes {
         Some(mut data) => {
             if data.is_empty() {
@@ -295,19 +364,27 @@ fn import_book(
 
 #[tauri::command]
 fn book_cache_of(app: tauri::AppHandle, key: String) -> Result<Option<String>, String> {
-    let target = book_cache_path(&app, &key)?;
-    if std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
-        Ok(Some(target.to_string_lossy().to_string()))
-    } else {
-        Ok(None)
-    }
+    Ok(find_book_cache(&app, &key)?.map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
 fn remove_book_cache(app: tauri::AppHandle, key: String) -> Result<(), String> {
-    let target = book_cache_path(&app, &key)?;
-    if target.exists() {
-        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+    let dir = book_cache_dir_of(&app)?;
+    let base = safe_key(&key, "book");
+    let prefix = format!("{}.", base);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == base || name.starts_with(&prefix) {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(())
 }
@@ -345,6 +422,55 @@ fn open_books_cache_dir(app: tauri::AppHandle) -> Result<(), String> {
     Err("当前平台不支持打开目录".into())
 }
 
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    let dir = if p.is_dir() {
+        p.clone()
+    } else {
+        p.parent()
+            .map(|d| d.to_path_buf())
+            .ok_or_else(|| "无法定位所在文件夹".to_string())?
+    };
+    if !dir.exists() {
+        return Err("所在文件夹不存在".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if p.is_file() {
+            std::process::Command::new("explorer")
+                .arg("/select,")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        std::process::Command::new("explorer")
+            .arg(dir.to_string_lossy().to_string())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir.to_string_lossy().to_string())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir.to_string_lossy().to_string())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("当前平台不支持打开目录".into())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -370,6 +496,7 @@ pub fn run() {
             set_books_cache_dir,
             move_books_cache_to_default,
             open_books_cache_dir,
+            reveal_in_explorer,
             fonts::list_system_fonts,
             tts::tts_system_voices,
             tts::tts_system_speak

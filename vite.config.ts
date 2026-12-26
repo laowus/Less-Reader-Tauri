@@ -1,12 +1,27 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
+const rootDir = fileURLToPath(new URL(".", import.meta.url));
+const useVendorFoliate = process.env.VITE_FOLIATE === "vendor";
+const foliateAlias = useVendorFoliate
+  ? [
+      {
+        find: /^foliate-js\/(.*)$/,
+        replacement: resolve(rootDir, "vendor/foliate-js/$1"),
+      },
+    ]
+  : [];
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue()],
+  resolve: {
+    alias: [...foliateAlias],
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

@@ -396,6 +396,7 @@ interface TocAnchor {
   key: number;
   section: number;
   domId: string;
+  ordinal: number;
 }
 
 function tocAnchors(): TocAnchor[] {
@@ -416,11 +417,22 @@ function tocAnchors(): TocAnchor[] {
     if (posMatch) {
       const pos = posMatch[1];
       let section = lastSection;
-      const resolved = book?.resolveHref?.(`filepos:${pos}`);
-      if (typeof resolved?.index === "number") section = resolved.index;
+      let ordinal = Number(pos);
+      const resolved = book?.resolveHref?.(`filepos:${pos}`) as
+        | { index?: number }
+        | Promise<{ index?: number }>
+        | null
+        | undefined;
+      if (resolved && typeof resolved === "object" && "then" in resolved) {
+        section = lastSection;
+      } else if (resolved && typeof resolved.index === "number") {
+        section = resolved.index;
+        lastSection = section;
+      }
       if (section < 0) section = 0;
       lastSection = section;
-      out.push({ key: e.key, section, domId: `filepos${pos}` });
+      if (!Number.isFinite(ordinal)) ordinal = out.length;
+      out.push({ key: e.key, section, domId: `filepos${pos}`, ordinal });
       continue;
     }
     const { path, fragment } = splitHref(raw);
@@ -430,7 +442,7 @@ function tocAnchors(): TocAnchor[] {
     if (path) lastPath = path;
     lastSection = section;
     const domId = fragment || (sections[section]?.id != null ? `hreader-sec-${section}` : "");
-    out.push({ key: e.key, section, domId });
+    out.push({ key: e.key, section, domId, ordinal: -1 });
   }
   return out;
 }
@@ -473,9 +485,39 @@ function visibleAnchor(contents: { index: number; doc: Document }[]): Range | nu
   return null;
 }
 
+function tocKeyOfHref(href: string | undefined | null): number {
+  if (!href) return -1;
+  const norm = (s: string) => s.trim().replace(/^\.?\//, "");
+  const target = norm(href);
+  for (const e of tocEntries.value) {
+    if (!e.href) continue;
+    if (norm(e.href) === target) return e.key;
+    const pe = e.href.match(/filepos:([^\s#?]+)/i);
+    const pt = href.match(/filepos:([^\s#?]+)/i);
+    if (pe && pt && pe[1] === pt[1]) return e.key;
+    const ea = splitHref(e.href);
+    const ta = splitHref(href);
+    if ((ea.path || "") === (ta.path || "") && ea.fragment && ta.fragment && ea.fragment === ta.fragment) return e.key;
+  }
+  return -1;
+}
+
+let lastTocHref: string | null = null;
+
 function syncActiveToc(range: Range | null) {
+  if (!tocEntries.value.length) {
+    activeTocKey.value = -1;
+    return;
+  }
+
+  const byHref = tocKeyOfHref(lastTocHref);
+  if (byHref >= 0) {
+    activeTocKey.value = byHref;
+    return;
+  }
+
   const contents = rendererContents();
-  if (!contents.length || !tocEntries.value.length) {
+  if (!contents.length) {
     activeTocKey.value = -1;
     return;
   }
@@ -492,30 +534,39 @@ function syncActiveToc(range: Range | null) {
   });
   const cur = active ?? contents[0];
   const doc = cur.doc;
-  const start = range?.startContainer ?? doc.body;
 
   let best = -1;
   for (const a of anchors) {
-    if (a.section < cur.index) {
-      best = a.key;
-      continue;
-    }
-    if (a.section > cur.index) break;
+    if (a.section <= cur.index) best = a.key;
+    else break;
+  }
+  for (const a of anchors) {
+    if (a.section !== cur.index) continue;
     const el = findFragmentElement(doc, a.domId);
-    if (!el || range == null) {
+    if (!el) continue;
+    if (!range) {
       best = a.key;
       continue;
     }
     try {
-      const cmp = el.compareDocumentPosition(start);
-      if (cmp & Node.DOCUMENT_POSITION_FOLLOWING) best = a.key;
+      if (range.comparePoint(el, 0) <= 0) best = a.key;
+      else break;
     } catch {
       best = a.key;
     }
   }
-  if (best === -1) best = anchors[0].key;
+  if (best === -1) {
+    for (const a of anchors) {
+      if (a.section > cur.index) {
+        best = a.key;
+        break;
+      }
+    }
+  }
+  if (best === -1) best = anchors[anchors.length - 1].key;
   activeTocKey.value = best;
 }
+
 
 function pdfActiveTocKey(): number {
   const page = (pdfRenderer?.currentIndex() ?? 0) + 1;
@@ -558,7 +609,9 @@ function onRelocate(e: Event) {
       ? `${(detail.fraction * 100).toFixed(1)}%`
       : "";
   locationLabel.value = parts.join(" · ");
-  pendingRange = detail?.range ?? null;
+  const tocHref = detail?.tocItem?.href ?? null;
+  lastTocHref = tocHref;
+  pendingRange = detail?.range ?? visibleAnchor(rendererContents()) ?? pendingRange;
   scheduleSyncActiveToc();
 }
 
@@ -1044,50 +1097,31 @@ export async function goToBlock(loc: BlockLocation): Promise<Element | null> {
 export async function goToHref(href: string) {
   if (pdfMode.value) {
     if (!pdfRenderer) return;
-    const m = /^page:(\d+)/.exec(href ?? '');
+    const m = /^page:(\d+)/.exec(href ?? "");
     if (m) await pdfRenderer.goTo(Number(m[1]) - 1);
     return;
   }
   if (!href) return;
   const view = viewRef.value;
   if (!view) return;
-  const book = view.book as unknown as
-    | {
-        resolveHref?: (h: string) => { index?: number } | null;
-        sections?: unknown[];
-      }
-    | undefined;
-  const resolve = book?.resolveHref;
-  const tryGo = async (target: string): Promise<boolean> => {
-    let resolved: { index?: number } | null = null;
-    try {
-      resolved = resolve ? resolve.call(book, target) : null;
-    } catch {
-      resolved = null;
-    }
-    if (!resolved || typeof resolved.index !== 'number' || resolved.index < 0) return false;
-    programmaticTurns += 1;
-    try {
-      await view.goTo(target);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      setTimeout(() => {
-        programmaticTurns = Math.max(0, programmaticTurns - 1);
-      }, 500);
-    }
-  };
-  const candidates: string[] = [href];
-  const deduped = href.replace(/\/([^/]+)\/\1\//, '/$1/');
-  if (deduped !== href) candidates.push(deduped);
-  if (href.indexOf('OEBPS/OEBPS/') >= 0) candidates.push(href.replace(/OEBPS\/OEBPS\//g, 'OEBPS/'));
-  const prefixedNoDir = href.replace(/^OEBPS\//, '');
-  if (prefixedNoDir !== href) candidates.push(prefixedNoDir);
-  for (const target of candidates) {
-    if (await tryGo(target)) return;
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
   }
-  console.warn('[goToHref] all candidates failed:', candidates);
+  programmaticTurns += 1;
+  try {
+    await view.goTo(href);
+  } catch {
+    try {
+      await view.goTo(href);
+    } catch {
+      /* 忽略 */
+    }
+  } finally {
+    setTimeout(() => {
+      programmaticTurns = Math.max(0, programmaticTurns - 1);
+    }, 400);
+  }
+  scheduleSyncActiveToc();
 }
 
 export function currentSectionIndex(): number {

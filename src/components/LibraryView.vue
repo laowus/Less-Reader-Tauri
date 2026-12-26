@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BookOpen, Code2, ExternalLink, FilePenLine, FolderOpen, Github, HeartHandshake, Info, ImagePlus, RefreshCw, RotateCcw, Settings, Trash2, UploadCloud, X } from "lucide-vue-next";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -16,6 +17,9 @@ import {
   type CacheDirRelocateResult,
 } from "../core/bookCache";
 import { addBooks, books, clearBookCover, dragState, removeBook, resetBookCache, setBookCover, setBookMeta, type BookItem } from "../core/useLibrary";
+import { cacheKeyOf, existingBookCache } from "../core/bookCache";
+import { existingDerivedEpub, isTxtSource } from "../core/derivedEpub";
+import { activeImports, importBusy, importOverallPercent, importTasks, importingCount, stageLabel } from "../core/importState";
 
 const emit = defineEmits<{
   (e: "open", path: string, id: string): void;
@@ -38,6 +42,31 @@ function openInfo(e: Event, book: BookItem) {
   infoTarget.value = book;
   infoTitle.value = book.title ?? "";
   infoAuthor.value = book.author ?? "";
+  void resolveEffectivePath(book);
+}
+
+const effectivePath = ref("");
+
+async function resolveEffectivePath(book: BookItem) {
+  effectivePath.value = "";
+  let resolved = book.cachePath ?? "";
+  if (!resolved) {
+    resolved = (await existingBookCache(cacheKeyOf(book.path, book.id))) ?? "";
+  }
+  if (!resolved && isTxtSource(book.path)) {
+    resolved = (await existingDerivedEpub(book.path)) ?? "";
+  }
+  if (!resolved && !isTxtSource(book.path)) resolved = book.path;
+  if (infoTarget.value?.id === book.id) effectivePath.value = resolved;
+}
+
+async function openDir(path: string) {
+  if (!path) return;
+  try {
+    await invoke("reveal_in_explorer", { path });
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 function closeInfo() {
@@ -114,6 +143,7 @@ function onDrop(e: DragEvent) {
 }
 
 function onOpen(book: BookItem) {
+  if (isImporting(book.id)) return;
   emit("open", book.path, book.id);
 }
 
@@ -135,14 +165,50 @@ function onRemove(e: MouseEvent, book: BookItem) {
   removeBook(book.id);
 }
 
-function formatDate(ts: number): string {
-  const d = new Date(ts);
-  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
 
 function formatTag(format: string): string {
   return format ? format.toUpperCase() : "BOOK";
+}
+
+function extOf(path: string): string {
+  const name = path.split(/[\\/]/).pop() ?? "";
+  const i = name.lastIndexOf(".");
+  return i >= 0 ? name.slice(i + 1).toUpperCase() : "";
+}
+
+function effectiveFormat(book: BookItem): string {
+  if (effectivePath.value) {
+    const ext = extOf(effectivePath.value);
+    if (ext) return ext;
+  }
+  if (isTxtSource(book.path)) return "EPUB";
+  return formatTag(book.format);
+}
+function stripExt(name: string): string {
+  const i = name.lastIndexOf(".");
+  return i > 0 ? name.slice(0, i) : name;
+}
+
+const coverPalette = [
+  ["#2f4f6f", "#3d6a8f"],
+  ["#1f6f5c", "#2e8b74"],
+  ["#6b4a2f", "#8a6240"],
+  ["#4a3f6b", "#63568a"],
+  ["#7a3b3b", "#9c4f4f"],
+  ["#2e5f5a", "#3f7d76"],
+  ["#5a4a3a", "#7a654f"],
+  ["#33475b", "#47617a"],
+] as const;
+
+function coverTone(book: BookItem): Record<string, string> {
+  if (book.cover) return {};
+  let h = 0;
+  const key = book.id || book.path || book.name;
+  for (let i = 0; i < key.length; i += 1) {
+    h = (h * 31 + key.charCodeAt(i)) % 9973;
+  }
+  const [from, to] = coverPalette[h % coverPalette.length];
+  return { background: `linear-gradient(160deg, ${from} 0%, ${to} 100%)` };
 }
 
 function onCoverError(e: Event) {
@@ -320,6 +386,15 @@ function percentOf(progress: number | undefined): string {
   return `${p}%`;
 }
 
+function importTaskOf(id: string) {
+  return importTasks.value.find((t) => t.id === id);
+}
+
+function isImporting(id: string): boolean {
+  const task = importTaskOf(id);
+  return !!task && task.stage !== "done" && task.stage !== "failed";
+}
+
 defineExpose({ addBooks });
 </script>
 
@@ -341,9 +416,14 @@ defineExpose({ addBooks });
         共 {{ bookCount }} 本
       </span>
       <div class="lib-actions">
-        <button class="lib-btn" title="从文件选择添加" @click="emit('pick')">
+        <button
+          class="lib-btn"
+          title="从文件选择添加"
+          :disabled="importBusy"
+          @click="emit('pick')"
+        >
           <FolderOpen :size="15" />
-          <span>添加书籍</span>
+          <span>{{ importBusy ? "导入中…" : "添加书籍" }}</span>
         </button>
         <button
           class="lib-btn icon-btn"
@@ -363,19 +443,21 @@ defineExpose({ addBooks });
       </div>
       <h2>拖入你的电子书</h2>
       <p>把 EPUB、MOBI 或 TXT 文件拖到这里，或点击下方按钮选择文件</p>
-      <button class="lib-btn primary" @click="emit('pick')">选择文件</button>
+      <button class="lib-btn primary" :disabled="importBusy" @click="emit('pick')">
+        {{ importBusy ? "导入中…" : "选择文件" }}
+      </button>
       <p class="empty-tip">支持 EPUB / MOBI / AZW / AZW3 / FB2 / FBZ / CBZ / TXT / HTML</p>
     </div>
-
     <div v-else class="lib-grid">
       <article
         v-for="book in books"
         :key="book.id"
         class="book-card"
-        :title="book.path"
+        :class="{ importing: isImporting(book.id) }"
+        :title="book.cachePath || book.path"
         @click="onOpen(book)"
       >
-        <div class="book-spine">
+        <div class="book-spine" :style="coverTone(book)">
           <img
             v-if="book.cover"
             class="book-cover"
@@ -383,38 +465,64 @@ defineExpose({ addBooks });
             :alt="book.name"
             @error="onCoverError"
           />
-          <template v-else>
-            <BookOpen :size="30" class="book-glyph" />
-          </template>
-          <span class="book-format">{{ formatTag(book.format) }}</span>
+          <div v-else class="cover-fallback">
+            <span class="cover-format">{{ formatTag(book.format) }}</span>
+            <span class="cover-title">{{ book.title || stripExt(book.name) }}</span>
+            <span class="cover-author">{{ book.author || "未知作者" }}</span>
+          </div>
         </div>
         <div class="book-meta">
-          <span class="book-name">{{ book.title || book.name }}</span>
-          <div class="book-sub">
-            <span v-if="book.author" class="book-author">{{ book.author }}</span>
-            <button
-              class="book-edit"
-              title="编辑书籍信息"
-              aria-label="编辑书籍信息"
-              @click="openInfo($event, book)"
-            >
-              <Info :size="12" />
-              <span>信息</span>
-            </button>
-            <button
-              class="book-edit"
-              title="编辑并导出"
-              aria-label="编辑并导出"
-              @click="onEdit($event, book)"
-            >
-              <FilePenLine :size="12" />
-              <span>编辑</span>
-            </button>
+          <div class="book-title-row">
+            <span class="book-name">{{ book.title || stripExt(book.name) }}</span>
+            <span class="book-format">{{ formatTag(book.format) }}</span>
           </div>
-          <div class="book-progress" v-if="book.progress !== undefined">
+          <div class="book-sub">
+            <span class="book-author">{{ book.author || "未知作者" }}</span>
+            <div class="book-actions">
+              <button
+                class="book-edit"
+                title="编辑书籍信息"
+                aria-label="编辑书籍信息"
+                @click="openInfo($event, book)"
+              >
+                <Info :size="12" />
+                <span>信息</span>
+              </button>
+              <button
+                class="book-edit"
+                title="编辑并导出"
+                aria-label="编辑并导出"
+                @click="onEdit($event, book)"
+              >
+                <FilePenLine :size="12" />
+                <span>编辑</span>
+              </button>
+            </div>
+          </div>
+          <div class="book-progress import" v-if="importTaskOf(book.id)">
+            <div class="book-progress-bar">
+              <div
+                class="book-progress-fill import"
+                :class="{ failed: importTaskOf(book.id)?.stage === 'failed' }"
+                :style="{ width: percentOf((importTaskOf(book.id)?.percent ?? 0) / 100) }"
+              ></div>
+            </div>
+            <span class="book-progress-text">
+              {{
+                importTaskOf(book.id)?.stage === "failed"
+                  ? "导入失败"
+                  : importTaskOf(book.id)?.stage === "done"
+                    ? "已完成"
+                    : stageLabel(importTaskOf(book.id)!.stage)
+              }}
+            </span>
+          </div>
+          <div class="book-progress" v-else-if="book.progress !== undefined">
+            <div class="book-progress-bar">
+              <div class="book-progress-fill" :style="{ width: percentOf(book.progress) }"></div>
+            </div>
             <span class="book-progress-text">{{ percentOf(book.progress) }}</span>
           </div>
-          <span v-else class="book-date">{{ formatDate(book.addedAt) }}</span>
         </div>
         <button
           class="book-remove"
@@ -473,25 +581,44 @@ defineExpose({ addBooks });
               <input v-model="infoAuthor" placeholder="可留空" />
             </label>
             <div class="info-field readonly">
-              <span>文件</span>
-              <span class="info-file" :title="infoTarget.path">{{ infoTarget.name }}</span>
+              <span class="info-label">原文件</span>
+              <span class="info-file" :title="infoTarget.path">{{ infoTarget.path }}</span>
+              <button
+                type="button"
+                class="info-open"
+                title="打开所在文件夹"
+                @click="openDir(infoTarget.path)"
+              >
+                <FolderOpen :size="13" />
+                <span>打开目录</span>
+              </button>
             </div>
             <div class="info-field readonly">
-              <span>格式</span>
-              <span>{{ formatTag(infoTarget.format) }}</span>
-            </div>
-            <div class="info-field readonly">
-              <span>副本</span>
-              <span class="info-file" :title="infoTarget.cachePath || ''">
-                {{ infoTarget.cachePath ? "已生成（编辑只改副本）" : "生成中 / 读取原文件" }}
+              <span class="info-label">实际文件</span>
+              <span class="info-file" :title="effectivePath || infoTarget.path">
+                {{ effectivePath || (isTxtSource(infoTarget.path) ? "EPUB 副本生成中…" : "未知") }}
               </span>
+              <button
+                type="button"
+                class="info-open"
+                title="打开所在文件夹"
+                :disabled="!effectivePath"
+                @click="openDir(effectivePath || infoTarget.path)"
+              >
+                <FolderOpen :size="13" />
+                <span>打开目录</span>
+              </button>
+            </div>
+            <div class="info-field readonly">
+              <span class="info-label">格式</span>
+              <span>{{ effectiveFormat(infoTarget) }}</span>
             </div>
           </div>
         </div>
         <footer class="info-foot">
           <button
             class="info-btn ghost"
-            :disabled="restoring || !infoTarget.cachePath"
+            :disabled="restoring || !effectivePath"
             @click="restoreOriginal"
           >
             <span>{{ restoring ? "还原中…" : "还原原文件" }}</span>
@@ -499,6 +626,25 @@ defineExpose({ addBooks });
           <button class="info-btn ghost" @click="closeInfo">取消</button>
           <button class="info-btn primary" @click="saveInfo">保存</button>
         </footer>
+      </div>
+    </div>
+
+    <div v-if="importBusy" class="import-mask">
+      <div class="import-card">
+        <div class="import-head">
+          <span class="import-title">正在导入 {{ importingCount }} 本书</span>
+          <span class="import-percent">{{ importOverallPercent }}%</span>
+        </div>
+        <div class="import-track">
+          <div class="import-fill" :style="{ width: importOverallPercent + '%' }"></div>
+        </div>
+        <ul class="import-list">
+          <li v-for="task in activeImports" :key="task.id" class="import-item">
+            <span class="import-name" :title="task.name">{{ task.name }}</span>
+            <span class="import-stage">{{ stageLabel(task.stage) }}</span>
+          </li>
+        </ul>
+        <p class="import-hint">正在处理大文件或转换 TXT，请稍候，不要重复点击导入</p>
       </div>
     </div>
 
@@ -905,10 +1051,11 @@ defineExpose({ addBooks });
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 106px;
+  aspect-ratio: 3 / 4;
   background: linear-gradient(140deg, #dfe9fb 0%, #c9d9f4 100%);
   color: #45629a;
   overflow: hidden;
+  box-shadow: inset -6px 0 10px -6px rgba(0, 0, 0, 0.35);
 }
 .book-spine:has(.book-cover) {
   background: #f4f4f2;
@@ -916,29 +1063,67 @@ defineExpose({ addBooks });
 .book-cover {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
   display: block;
-}
-.book-glyph {
-  opacity: 0.55;
 }
 .book-cover.is-placeholder {
   object-fit: contain;
   padding: 14px;
   box-sizing: border-box;
 }
+.cover-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  padding: 12px 10px 14px;
+  box-sizing: border-box;
+  color: #fff;
+  text-align: center;
+}
+.cover-format {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  opacity: 0.85;
+  text-transform: uppercase;
+}
+.cover-title {
+  align-self: center;
+  padding: 8px 2px;
+  max-height: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+.cover-author {
+  position: relative;
+  padding-top: 10px;
+  font-size: 10px;
+  opacity: 0.85;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .book-format {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  padding: 2px 6px;
-  font-size: 9px;
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  font-size: 8.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: #2f6feb;
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(47, 111, 235, 0.1);
   border-radius: 4px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 .book-meta {
   display: flex;
@@ -946,17 +1131,22 @@ defineExpose({ addBooks });
   gap: 3px;
   padding: 8px 10px 10px;
 }
+.book-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .book-name {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 11.5px;
   font-weight: 500;
   color: #2b2b2b;
   line-height: 1.3;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  -webkit-box-orient: vertical;
+  white-space: nowrap;
   overflow: hidden;
-  word-break: break-all;
+  text-overflow: ellipsis;
 }
 .book-author {
   flex: 1 1 auto;
@@ -968,18 +1158,124 @@ defineExpose({ addBooks });
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.book-date {
-  font-size: 9.5px;
-  color: #9a9a9a;
-}
 .book-progress {
   display: flex;
   align-items: center;
+  gap: 6px;
+  margin-top: 1px;
+}
+.book-progress-bar {
+  flex: 1 1 auto;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(47, 111, 235, 0.15);
+  overflow: hidden;
+}
+.book-progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: #2f6feb;
 }
 .book-progress-text {
+  flex: 0 0 auto;
   font-size: 9.5px;
   color: #6c7a90;
   font-variant-numeric: tabular-nums;
+}
+.book-progress.import .book-progress-text {
+  color: #2f6feb;
+}
+.book-progress-fill.import {
+  background: linear-gradient(90deg, #2f6feb, #4d8bf5);
+}
+.book-progress-fill.import.failed {
+  background: #d9534f;
+}
+.book-card.importing {
+  cursor: progress;
+}
+.import-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(30, 34, 40, 0.28);
+  backdrop-filter: blur(1.5px);
+  animation: info-fade 0.15s ease;
+}
+.import-card {
+  width: 340px;
+  max-width: calc(100vw - 48px);
+  padding: 18px 20px 15px;
+  box-sizing: border-box;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.22);
+}
+.import-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.import-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #2a2d31;
+}
+.import-percent {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #2f6feb;
+  font-variant-numeric: tabular-nums;
+}
+.import-track {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(47, 111, 235, 0.14);
+  overflow: hidden;
+}
+.import-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #2f6feb, #4d8bf5);
+  transition: width 0.25s ease;
+}
+.import-list {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.import-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 0;
+  font-size: 12px;
+  color: #4a4f57;
+}
+.import-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.import-stage {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #2f6feb;
+}
+.import-hint {
+  margin: 11px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #98a1ad;
 }
 .book-remove {
   position: absolute;
@@ -1032,9 +1328,16 @@ defineExpose({ addBooks });
 .book-sub {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 6px;
+  justify-content: space-between;
+  gap: 6px;
   min-height: 18px;
+}
+.book-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 .drop-mask {
   position: absolute;
@@ -1178,13 +1481,47 @@ defineExpose({ addBooks });
   align-items: center;
   gap: 8px;
 }
+.info-label {
+  flex: 0 0 52px;
+  font-size: 12px;
+  color: #888;
+}
 .info-file {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 12.5px;
+  font-size: 12px;
   color: #3a3a3a;
+}
+.info-file.is-empty {
+  color: #aaa;
+  font-style: italic;
+}
+.info-open {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid #d6d2c8;
+  border-radius: 7px;
+  background: #fff;
+  color: #4a5a74;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.info-open:hover:not(:disabled) {
+  border-color: #2f6feb;
+  color: #2f6feb;
+  background: rgba(47, 111, 235, 0.06);
+}
+.info-open:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .info-foot {
   display: flex;

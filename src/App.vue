@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import LibraryView from "./components/LibraryView.vue";
 import { addBooks, enrichBookMeta, enrichMissingMeta, listenFileDrop, prepareMissingCache, reloadBooks, stopListenFileDrop, type BookItem } from "./core/useLibrary";
+import { importBusy } from "./core/importState";
 import { chooseBookFiles } from "./core/reader";
 import { openEditorWindow, openReaderWindow } from "./core/windows";
 
@@ -11,12 +12,12 @@ function parseMetaInBackground(items: BookItem[]) {
 }
 
 async function onPick() {
+  if (importBusy.value) return;
   const paths = await chooseBookFiles();
   if (!paths.length) return;
   const added = addBooks(paths);
   if (!added.length) return;
   parseMetaInBackground(added);
-  await openReaderWindow(added[0].path, added[0].id, added[0].name);
 }
 
 async function onOpenBook(path: string, id: string) {
@@ -34,6 +35,7 @@ onMounted(() => {
   enrichMissingMeta();
   prepareMissingCache();
   void listenFileDrop((paths) => {
+    if (importBusy.value) return;
     const added = addBooks(paths);
     parseMetaInBackground(added);
   });

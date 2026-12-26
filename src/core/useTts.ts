@@ -1,4 +1,4 @@
-﻿import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { onBeforeUnmount, ref } from "vue";
 import { audioToBase64, fetchEdgeSpeechCached } from "./edgeTts";
@@ -652,7 +652,12 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
     startSent = first?.sentIndex ?? 0;
   }
   if (!block) return;
-  await followSentence(block, startSent);
+  {
+    const rr = block.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const visibleByPage = !loc && rr.height > 0 && rr.bottom > 0 && rr.top < vh;
+    if (!visibleByPage) await followSentence(block, startSent);
+  }
   speakingBlock = block;
   speakingSentIndex = startSent;
   spokenCursor.set(block, startSent - 1);

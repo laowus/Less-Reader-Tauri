@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { readBookMeta } from "./reader";
 import { dropDerivedEpub } from "./derivedEpub";
 import { cacheKeyOf, ensureBookCache, isCacheablePath, dropBookCache } from "./bookCache";
+import { finishImport, startImport } from "./importState";
 
 export interface BookItem {
   id: string;
@@ -91,7 +92,11 @@ export function addBooks(paths: string[]): BookItem[] {
   }
   if (added.length) {
     books.value = persistBooks([...added, ...books.value]);
-    for (const item of added) void prepareBookCache(item.id, item.path);
+    for (const item of added) {
+      if (!isCacheablePath(item.path)) continue;
+      startImport(item.id, item.name);
+      void prepareBookCache(item.id, item.path);
+    }
   }
   return added;
 }
@@ -107,9 +112,13 @@ export async function prepareBookCache(id: string, path: string): Promise<string
   if (!id || !path || !isCacheablePath(path)) return null;
   const item = books.value.find((b) => b.id === id);
   const cached = item?.cachePath;
-  if (cached) return cached;
-  const ready = await ensureBookCache(path, cacheKeyOf(path, id));
+  if (cached) {
+    finishImport(id, true);
+    return cached;
+  }
+  const ready = await ensureBookCache(path, cacheKeyOf(path, id), id);
   if (ready) setBookCachePath(id, ready);
+  finishImport(id, !!ready);
   return ready;
 }
 
@@ -129,6 +138,7 @@ export async function resetBookCache(id: string): Promise<boolean> {
     delete item.cachePath;
     books.value = persistBooks([...books.value]);
   }
+  if (isCacheablePath(item.path)) startImport(id, item.name);
   const ready = await prepareBookCache(id, item.path);
   return !!ready;
 }

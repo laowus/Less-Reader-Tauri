@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { openPath } from '@tauri-apps/plugin-opener'
 import { openEpubInTauri, releaseOpenedFile } from './reader'
 import { makeTxtEpubFile } from './txt'
+import { updateImport } from './importState'
 
 export const CACHEABLE_EXT = ['txt', 'epub', 'mobi', 'azw', 'azw3', 'fb2', 'fbz', 'cbz']
 
@@ -20,9 +21,18 @@ function stemOf(name: string): string {
   return name.replace(/\.[^.]+$/, '')
 }
 
-async function writeCache(source: string, key: string, bytes: Uint8Array): Promise<string | null> {
+function cacheExtOf(source: string, isTxt: boolean): string {
+  if (isTxt) return 'epub'
+  const name = baseNameOf(source)
+  const i = name.lastIndexOf('.')
+  if (i < 0) return 'epub'
+  const ext = name.slice(i + 1).toLowerCase()
+  return ext || 'epub'
+}
+
+async function writeCache(source: string, key: string, bytes: Uint8Array, ext: string): Promise<string | null> {
   try {
-    return (await invoke<string>('import_book', { source, key, bytes })) || null
+    return (await invoke<string>('import_book', { source, key, ext, bytes })) || null
   } catch {
     return null
   }
@@ -109,43 +119,55 @@ export function cacheKeyOf(path: string, id: string): string {
 
 const building = new Map<string, Promise<string | null>>()
 
-async function buildCache(source: string, key: string): Promise<string | null> {
+async function buildCache(source: string, key: string, taskId?: string): Promise<string | null> {
+  const mark = (stage: 'reading' | 'converting' | 'writing', ratio = 0) => {
+    if (taskId) updateImport(taskId, stage, ratio)
+  }
+  const isTxt = /\.txt$/i.test(source)
+  const ext = cacheExtOf(source, isTxt)
+  mark('reading')
   const bytes = await readOriginalBytes(source)
   if (!bytes) {
     try {
-      return await invoke<string>('import_book', { source, key })
+      const path = await invoke<string>('import_book', { source, key, ext })
+      mark('writing', 1)
+      return path
     } catch {
       return null
     }
   }
-  if (/\.txt$/i.test(source)) {
+  if (isTxt) {
     try {
+      mark('converting')
       const file = new File([bytes as BlobPart], baseNameOf(source), { type: 'text/plain' })
       const epub = await makeTxtEpubFile(file, baseNameOf(source))
+      mark('converting', 1)
       const converted = new Uint8Array(await epub.arrayBuffer())
-      return await writeCache(source, key, converted)
+      mark('writing')
+      return await writeCache(source, key, converted, ext)
     } catch {
       return null
     }
   }
-  return await writeCache(source, key, bytes)
+  mark('writing')
+  return await writeCache(source, key, bytes, ext)
 }
 
-export async function ensureBookCache(source: string, key: string): Promise<string | null> {
+export async function ensureBookCache(source: string, key: string, taskId?: string): Promise<string | null> {
   if (!source || !key) return null
   const cached = await existingBookCache(key)
   if (cached) return cached
   const running = building.get(key)
   if (running) return running
-  const task = buildCache(source, key).finally(() => {
+  const task = buildCache(source, key, taskId).finally(() => {
     building.delete(key)
   })
   building.set(key, task)
   return task
 }
 
-export async function rebuildBookCache(source: string, key: string): Promise<string | null> {
+export async function rebuildBookCache(source: string, key: string, taskId?: string): Promise<string | null> {
   if (!source || !key) return null
   await dropBookCache(key)
-  return ensureBookCache(source, key)
+  return ensureBookCache(source, key, taskId)
 }

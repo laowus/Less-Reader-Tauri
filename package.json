@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "lessreader",
   "private": true,
   "version": "0.1.0",
@@ -12,7 +12,8 @@
     "tauri": "tauri",
     "tauri:build": "tauri build",
     "tauri:dev": "tauri dev",
-    "prepare": "node scripts/sync-pdfjs.mjs"
+    "postinstall": "patch-package",
+    "prepare": "node scripts/sync-pdfjs.mjs && patch-package"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -28,6 +29,7 @@
     "@tauri-apps/cli": "^2",
     "@vitejs/plugin-vue": "^6.0.7",
     "foliate-js": "^1.0.1",
+    "patch-package": "^8.0.1",
     "prettier": "^3.10.2",
     "typescript": "~6.0.3",
     "vite": "^8.0.16",

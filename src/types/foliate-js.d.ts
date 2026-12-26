@@ -1,4 +1,4 @@
-declare module 'foliate-js/view.js' {
+﻿declare module 'foliate-js/view.js' {
   export function makeBook(file: File | Blob | string): Promise<FoliateBook>
 
   export type BookLike = {
@@ -12,7 +12,7 @@ declare module 'foliate-js/view.js' {
     reason?: string
     index?: number
     label?: string
-    tocItem?: { label?: string }
+    tocItem?: { label?: string; href?: string; id?: number }
     pageItem?: { label?: string }
     section?: { current: number; total: number }
     location?: { current: number; next: number; total: number }
@@ -70,6 +70,7 @@ declare module 'foliate-js/view.js' {
     goLeft(): Promise<void>
     goRight(): Promise<void>
     goTo(target: unknown): Promise<void>
+    resolveNavigation?(target: unknown): { index?: number; anchor?: unknown } | null | undefined
     goToFraction(fraction: number): Promise<void>
     getSectionFractions(): number[]
   }
