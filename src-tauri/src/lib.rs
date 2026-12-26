@@ -122,14 +122,145 @@ fn safe_key(key: &str, fallback: &str) -> String {
 }
 
 fn book_cache_path(app: &tauri::AppHandle, key: &str) -> Result<std::path::PathBuf, String> {
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("books-cache");
+    let dir = current_books_cache_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = format!("{}.epub", safe_key(key, "book"));
     Ok(dir.join(name))
+}
+
+fn default_books_cache_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("books-cache"))
+}
+
+fn books_cache_config_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app
+        .path()
+        .app_config_dir()
+        .map_err(|e| e.to_string())?
+        .join("books-cache-dir.txt"))
+}
+
+fn current_books_cache_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    if let Ok(config) = books_cache_config_path(app) {
+        if let Ok(raw) = std::fs::read_to_string(&config) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = std::path::PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    default_books_cache_dir(app)
+}
+
+fn write_books_cache_dir_config(app: &tauri::AppHandle, dir: &std::path::Path) -> Result<(), String> {
+    let config = books_cache_config_path(app)?;
+    if let Some(parent) = config.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&config, dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())
+}
+
+fn rebase_cache_file_name(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("book");
+    if name.to_lowercase().ends_with(".epub") {
+        name.to_string()
+    } else {
+        format!("{}.epub", name)
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheDirRelocateResult {
+    moved: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+#[tauri::command]
+fn books_cache_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = current_books_cache_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn default_books_cache_dir_of(app: tauri::AppHandle) -> Result<String, String> {
+    Ok(default_books_cache_dir(&app)?
+        .to_string_lossy()
+        .to_string())
+}
+
+#[tauri::command]
+fn set_books_cache_dir(
+    app: tauri::AppHandle,
+    dir: String,
+) -> Result<CacheDirRelocateResult, String> {
+    let target = std::path::PathBuf::from(dir.trim());
+    if dir.trim().is_empty() {
+        return Err("缓存目录不能为空".into());
+    }
+    std::fs::create_dir_all(&target).map_err(|e| format!("无法创建目录：{}", e))?;
+    if !target.is_dir() {
+        return Err("目标路径不是文件夹".into());
+    }
+
+    let old = current_books_cache_dir(&app)?;
+    let mut moved = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+
+    if old != target {
+        if old.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&old) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let name = rebase_cache_file_name(&path);
+                    let dest = target.join(name);
+                    if dest.exists() || path == dest {
+                        skipped += 1;
+                        continue;
+                    }
+                    match std::fs::rename(&path, &dest) {
+                        Ok(()) => moved += 1,
+                        Err(_) => match std::fs::copy(&path, &dest) {
+                            Ok(_) => {
+                                let _ = std::fs::remove_file(&path);
+                                moved += 1;
+                            }
+                            Err(_) => failed += 1,
+                        },
+                    }
+                }
+            }
+        }
+        write_books_cache_dir_config(&app, &target)?;
+    }
+
+    Ok(CacheDirRelocateResult {
+        moved,
+        skipped,
+        failed,
+    })
+}
+
+#[tauri::command]
+fn move_books_cache_to_default(app: tauri::AppHandle) -> Result<CacheDirRelocateResult, String> {
+    let target = default_books_cache_dir(&app)?;
+    set_books_cache_dir(app, target.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -182,23 +313,8 @@ fn remove_book_cache(app: tauri::AppHandle, key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn books_cache_dir(app: tauri::AppHandle) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("books-cache");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.to_string_lossy().to_string())
-}
-
-#[tauri::command]
 fn open_books_cache_dir(app: tauri::AppHandle) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("books-cache");
+    let dir = current_books_cache_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
@@ -250,6 +366,9 @@ pub fn run() {
             book_cache_of,
             remove_book_cache,
             books_cache_dir,
+            default_books_cache_dir_of,
+            set_books_cache_dir,
+            move_books_cache_to_default,
             open_books_cache_dir,
             fonts::list_system_fonts,
             tts::tts_system_voices,

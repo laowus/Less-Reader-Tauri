@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, FilePenLine, FolderOpen, HardDrive, Info, ImagePlus, Trash2, UploadCloud, X } from "lucide-vue-next";
+import { open } from "@tauri-apps/plugin-dialog";
+import { BookOpen, Code2, ExternalLink, FilePenLine, FolderOpen, Github, HeartHandshake, Info, ImagePlus, RefreshCw, RotateCcw, Settings, Trash2, UploadCloud, X } from "lucide-vue-next";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import WindowControls from "./WindowControls.vue";
-import { openBooksCacheDir } from "../core/bookCache";
+import wechatQr from "../assets/weichat.jpg";
+import alipayQr from "../assets/alipay.jpg";
+import {
+  currentBooksCacheDir,
+  defaultBooksCacheDir,
+  moveBooksCacheToDefault,
+  openBooksCacheDir,
+  setBooksCacheDir,
+  type CacheDirRelocateResult,
+} from "../core/bookCache";
 import { addBooks, books, clearBookCover, dragState, removeBook, resetBookCache, setBookCover, setBookMeta, type BookItem } from "../core/useLibrary";
 
 const emit = defineEmits<{
@@ -124,22 +135,6 @@ function onRemove(e: MouseEvent, book: BookItem) {
   removeBook(book.id);
 }
 
-const cacheOpening = ref(false);
-const cacheError = ref("");
-
-async function onOpenCache() {
-  if (cacheOpening.value) return;
-  cacheOpening.value = true;
-  cacheError.value = "";
-  try {
-    const result = await openBooksCacheDir();
-    if (!result.ok) cacheError.value = result.error || "打开缓存目录失败";
-  } finally {
-    cacheOpening.value = false;
-  }
-  if (cacheError.value) setTimeout(() => (cacheError.value = ""), 4000);
-}
-
 function formatDate(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
@@ -148,6 +143,176 @@ function formatDate(ts: number): string {
 
 function formatTag(format: string): string {
   return format ? format.toUpperCase() : "BOOK";
+}
+
+function onCoverError(e: Event) {
+  const el = e.target as HTMLImageElement;
+  if (el.dataset.fallback) {
+    el.remove();
+    return;
+  }
+  el.dataset.fallback = "1";
+  el.classList.add("is-placeholder");
+  el.src =
+    "data:image/svg+xml;charset=utf-8," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="160" viewBox="0 0 120 160">' +
+        '<rect width="120" height="160" fill="#e9eef7"/>' +
+        '<path d="M40 58h34a3 3 0 0 1 3 3v44a3 3 0 0 1-3 3H40a3 3 0 0 1-3-3V61a3 3 0 0 1 3-3z" fill="none" stroke="#9aa4b5" stroke-width="2.5"/>' +
+        '<path d="M60 58v43" fill="none" stroke="#9aa4b5" stroke-width="2.5"/>' +
+        "</svg>",
+    );
+}
+
+type SettingKey = "general" | "about" | "donate" | "update";
+
+const appVersion = "0.1.0";
+
+const settingMenus: { key: SettingKey; label: string; icon: typeof Settings }[] = [
+  { key: "general", label: "设置", icon: Settings },
+  { key: "about", label: "软件介绍", icon: Info },
+  { key: "donate", label: "捐赠支持", icon: HeartHandshake },
+  { key: "update", label: "更新", icon: RefreshCw },
+];
+
+const settingsOpen = ref(false);
+const settingsTab = ref<SettingKey>("general");
+const settingCacheOpening = ref(false);
+const settingCacheError = ref("");
+const settingCacheInfo = ref("");
+const cacheDirPath = ref("");
+const cacheDirDefault = ref("");
+const cacheDirPicking = ref(false);
+const cacheDirMoving = ref(false);
+
+const cacheDirIsCustom = computed(
+  () => !!cacheDirPath.value && !!cacheDirDefault.value && !samePath(cacheDirPath.value, cacheDirDefault.value)
+);
+
+function samePath(a: string, b: string): boolean {
+  return a.replace(/[\\/]+$/, "").toLowerCase() === b.replace(/[\\/]+$/, "").toLowerCase();
+}
+
+async function loadCacheDir() {
+  const [current, fallback] = await Promise.all([currentBooksCacheDir(), defaultBooksCacheDir()]);
+  cacheDirPath.value = current;
+  cacheDirDefault.value = fallback;
+}
+
+function describeRelocate(result: CacheDirRelocateResult): string {
+  const parts = [`已迁移 ${result.moved} 个文件`];
+  if (result.skipped) parts.push(`跳过 ${result.skipped} 个同名文件`);
+  if (result.failed) parts.push(`${result.failed} 个迁移失败`);
+  return parts.join("，");
+}
+
+function openSettings() {
+  if (settingsOpen.value) return;
+  settingsTab.value = "general";
+  settingCacheError.value = "";
+  settingCacheInfo.value = "";
+  void loadCacheDir();
+  settingsOpen.value = true;
+}
+
+function closeSettings() {
+  settingsOpen.value = false;
+}
+
+async function onSettingsOpenCache() {
+  if (settingCacheOpening.value) return;
+  settingCacheOpening.value = true;
+  settingCacheError.value = "";
+  try {
+    const result = await openBooksCacheDir();
+    if (!result.ok) settingCacheError.value = result.error || "打开缓存目录失败";
+  } finally {
+    settingCacheOpening.value = false;
+  }
+}
+
+async function onChangeCacheDir() {
+  if (cacheDirPicking.value || cacheDirMoving.value) return;
+  cacheDirPicking.value = true;
+  settingCacheError.value = "";
+  settingCacheInfo.value = "";
+  try {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "选择书籍缓存文件夹",
+      defaultPath: cacheDirPath.value || undefined,
+    });
+    const target = typeof picked === "string" ? picked : Array.isArray(picked) ? picked[0] : null;
+    if (!target) return;
+    if (samePath(target, cacheDirPath.value)) {
+      settingCacheInfo.value = "所选目录与当前缓存目录相同，无需迁移";
+      return;
+    }
+    cacheDirMoving.value = true;
+    const result = await setBooksCacheDir(target);
+    settingCacheInfo.value = describeRelocate(result);
+    await loadCacheDir();
+  } catch (e) {
+    settingCacheError.value = String(e ?? "") || "修改缓存目录失败";
+  } finally {
+    cacheDirPicking.value = false;
+    cacheDirMoving.value = false;
+  }
+}
+
+async function onRestoreCacheDir() {
+  if (cacheDirMoving.value) return;
+  cacheDirMoving.value = true;
+  settingCacheError.value = "";
+  settingCacheInfo.value = "";
+  try {
+    const result = await moveBooksCacheToDefault();
+    settingCacheInfo.value = describeRelocate(result);
+    await loadCacheDir();
+  } catch (e) {
+    settingCacheError.value = String(e ?? "") || "恢复默认目录失败";
+  } finally {
+    cacheDirMoving.value = false;
+  }
+}
+
+const repo = {
+  github: "https://github.com/laowus/Less-Reader-Tauri",
+  gitee: "https://gitee.com/laowus/Less-Reader-Tauri",
+};
+
+const donateMethods = [
+  {
+    key: "wechat",
+    name: "微信支付",
+    hint: "打开微信扫一扫",
+    image: wechatQr,
+  },
+  {
+    key: "alipay",
+    name: "支付宝支付",
+    hint: "打开支付宝扫一扫",
+    image: alipayQr,
+  },
+];
+
+const donatePreview = ref<{ name: string; image: string } | null>(null);
+
+function previewDonate(item: { name: string; image: string }) {
+  donatePreview.value = { name: item.name, image: item.image };
+}
+
+function closeDonatePreview() {
+  donatePreview.value = null;
+}
+
+async function openRepo(url: string) {
+  try {
+    await openUrl(url);
+  } catch {
+    window.open(url, "_blank");
+  }
 }
 
 function percentOf(progress: number | undefined): string {
@@ -181,16 +346,14 @@ defineExpose({ addBooks });
           <span>添加书籍</span>
         </button>
         <button
-          class="lib-btn"
-          title="打开书籍缓存目录（书籍副本所在文件夹）"
-          :disabled="cacheOpening"
-          @click="onOpenCache"
+          class="lib-btn icon-btn"
+          title="设置"
+          aria-label="设置"
+          @click="openSettings"
         >
-          <HardDrive :size="15" />
-          <span>{{ cacheOpening ? "打开中…" : "打开缓存" }}</span>
+          <Settings :size="15" />
         </button>
       </div>
-      <div v-if="cacheError" class="cache-error">{{ cacheError }}</div>
       <WindowControls class="no-drag" inline @close="exitApp" />
     </header>
 
@@ -213,7 +376,13 @@ defineExpose({ addBooks });
         @click="onOpen(book)"
       >
         <div class="book-spine">
-          <img v-if="book.cover" class="book-cover" :src="book.cover" :alt="book.name" />
+          <img
+            v-if="book.cover"
+            class="book-cover"
+            :src="book.cover"
+            :alt="book.name"
+            @error="onCoverError"
+          />
           <template v-else>
             <BookOpen :size="30" class="book-glyph" />
           </template>
@@ -269,7 +438,12 @@ defineExpose({ addBooks });
         <div class="info-body">
           <div class="info-cover">
             <div class="cover-preview">
-              <img v-if="infoTarget.cover" :src="infoTarget.cover" :alt="infoTarget.name" />
+              <img
+                v-if="infoTarget.cover"
+                :src="infoTarget.cover"
+                :alt="infoTarget.name"
+                @error="onCoverError"
+              />
               <BookOpen v-else :size="32" class="cover-ph" />
             </div>
             <div class="cover-actions">
@@ -325,6 +499,227 @@ defineExpose({ addBooks });
           <button class="info-btn ghost" @click="closeInfo">取消</button>
           <button class="info-btn primary" @click="saveInfo">保存</button>
         </footer>
+      </div>
+    </div>
+
+    <div v-if="settingsOpen" class="settings-mask" @click.self="closeSettings">
+      <div class="settings-card" @click.stop>
+        <header class="settings-head">
+          <span class="settings-title">设置</span>
+          <button
+            class="settings-close"
+            title="关闭"
+            aria-label="关闭"
+            @click="closeSettings"
+          >
+            <X :size="16" />
+          </button>
+        </header>
+        <div class="settings-body">
+          <nav class="settings-menu" aria-label="设置菜单">
+            <button
+              v-for="item in settingMenus"
+              :key="item.key"
+              class="settings-menu-item"
+              :class="{ active: settingsTab === item.key }"
+              @click="settingsTab = item.key"
+            >
+              <component :is="item.icon" :size="15" />
+              <span>{{ item.label }}</span>
+            </button>
+          </nav>
+          <section class="settings-panel">
+            <div class="panel-inner">
+              <template v-if="settingsTab === 'general'">
+                <header class="panel-head">
+                  <h3 class="panel-title">缓存保存文件夹</h3>
+                  <p class="panel-sub">管理书籍副本在本地磁盘上的存放位置</p>
+                </header>
+
+                <div class="panel-block">
+                  <div class="block-text">
+                    <span class="block-label">
+                      书籍副本目录
+                      <span v-if="cacheDirIsCustom" class="block-tag">自定义</span>
+                    </span>
+                    <span class="block-desc">
+                      导入的书籍会在此目录生成一份副本，编辑只修改副本，原文件不受影响。
+                    </span>
+                    <span class="block-path" :title="cacheDirPath">
+                      {{ cacheDirPath || "读取中…" }}
+                    </span>
+                  </div>
+                  <div class="block-actions">
+                    <button
+                      class="settings-action ghost"
+                      :disabled="settingCacheOpening || !cacheDirPath"
+                      @click="onSettingsOpenCache"
+                    >
+                      <FolderOpen :size="14" />
+                      <span>{{ settingCacheOpening ? "打开中…" : "打开文件夹" }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="panel-block column">
+                  <div class="block-text">
+                    <span class="block-label">修改保存位置</span>
+                    <span class="block-desc">
+                      选择新的文件夹后，现有书籍副本会自动迁移到新位置，无需重新导入。
+                    </span>
+                  </div>
+                  <div class="block-actions wide">
+                    <button
+                      class="settings-action ghost"
+                      :disabled="cacheDirMoving || !cacheDirIsCustom"
+                      @click="onRestoreCacheDir"
+                    >
+                      <RotateCcw :size="14" />
+                      <span>恢复默认</span>
+                    </button>
+                    <button
+                      class="settings-action"
+                      :disabled="cacheDirPicking || cacheDirMoving"
+                      @click="onChangeCacheDir"
+                    >
+                      <FolderOpen :size="14" />
+                      <span>
+                        {{
+                          cacheDirMoving
+                            ? "正在迁移…"
+                            : cacheDirPicking
+                              ? "选择中…"
+                              : "更改文件夹"
+                        }}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="settingCacheInfo" class="panel-success">{{ settingCacheInfo }}</div>
+                <div v-if="settingCacheError" class="panel-error">{{ settingCacheError }}</div>
+
+                <div class="panel-note">
+                  <Info :size="13" />
+                  <span>迁移会移动副本文件，原书文件始终保留在原位置，不会被移动或删除。</span>
+                </div>
+              </template>
+
+              <template v-else-if="settingsTab === 'about'">
+                <header class="panel-head">
+                  <h3 class="panel-title">软件介绍</h3>
+                  <p class="panel-sub">轻量、纯粹的本地电子书阅读器</p>
+                </header>
+
+                <div class="about-hero">
+                  <img class="about-logo" src="../assets/logo.png" alt="" />
+                  <div class="about-name">
+                    <span class="about-app">简书</span>
+                    <span class="about-version">版本 {{ appVersion }}</span>
+                  </div>
+                </div>
+
+                <p class="about-desc">
+                  简书是一款基于 Tauri 的本地电子书阅读器，专注于轻量、纯粹的阅读体验。
+                </p>
+
+                <ul class="about-list">
+                  <li>支持 EPUB / MOBI / AZW / AZW3 / FB2 / FBZ / CBZ / TXT / HTML / PDF</li>
+                  <li>书架管理、封面与书籍信息自定义、编辑并导出副本</li>
+                  <li>拖入文件即可加入书架，阅读进度自动记录</li>
+                  <li>所有书籍与缓存均保存在本地，不上传、不联网</li>
+                </ul>
+
+                <div class="about-links">
+                  <span class="about-links-label">开源仓库</span>
+                  <div class="about-link-list">
+                    <button class="about-link" @click="openRepo(repo.github)">
+                      <Github :size="14" />
+                      <span>GitHub</span>
+                      <ExternalLink :size="11" />
+                    </button>
+                    <button class="about-link" @click="openRepo(repo.gitee)">
+                      <Code2 :size="14" />
+                      <span>Gitee</span>
+                      <ExternalLink :size="11" />
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <template v-else-if="settingsTab === 'donate'">
+                <header class="panel-head">
+                  <h3 class="panel-title">捐赠支持</h3>
+                  <p class="panel-sub">您的支持是我持续维护和改进这个项目的动力</p>
+                </header>
+
+                <p class="donate-desc">
+                  如果您喜欢简书，可以考虑通过捐赠来支持这个项目。您的捐赠将帮助我维护和改进这个项目。点击二维码可查看大图。
+                </p>
+
+                <div class="donate-grid">
+                  <div
+                    v-for="item in donateMethods"
+                    :key="item.key"
+                    class="donate-card"
+                  >
+                    <button
+                      class="donate-qr"
+                      :title="item.hint"
+                      @click="previewDonate(item)"
+                    >
+                      <img :src="item.image" :alt="item.name" />
+                    </button>
+                  </div>
+                </div>
+
+                <div class="panel-note">
+                  <Info :size="13" />
+                  <span>捐赠完全自愿，不影响软件的任何功能，感谢每一份心意。</span>
+                </div>
+              </template>
+
+              <template v-else>
+                <header class="panel-head">
+                  <h3 class="panel-title">更新</h3>
+                  <p class="panel-sub">检查是否有可用的新版本</p>
+                </header>
+
+                <div class="update-card">
+                  <div class="update-icon">
+                    <RefreshCw :size="22" />
+                  </div>
+                  <div class="update-body">
+                    <span class="update-current">当前版本 v{{ appVersion }}</span>
+                    <span class="update-state">更新功能正在开发中，敬请期待</span>
+                  </div>
+                  <button class="settings-action" disabled>
+                    <RefreshCw :size="14" />
+                    <span>检查更新</span>
+                  </button>
+                </div>
+
+                <div class="panel-note">
+                  <Info :size="13" />
+                  <span>开发完成后将支持一键检查新版本并提示下载，你也可以先前往开源仓库手动查看。</span>
+                </div>
+              </template>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="donatePreview" class="donate-preview-mask settings-mask" @click.self="closeDonatePreview">
+      <div class="donate-preview-card">
+        <div class="donate-preview-head">
+          <span>{{ donatePreview.name }}</span>
+          <button class="settings-close" aria-label="关闭" @click="closeDonatePreview">
+            <X :size="16" />
+          </button>
+        </div>
+        <img class="donate-preview-img" :src="donatePreview.image" :alt="donatePreview.name" />
+        <span class="donate-preview-hint">请使用对应 App 扫码</span>
       </div>
     </div>
 
@@ -384,43 +779,53 @@ defineExpose({ addBooks });
   margin-left: auto;
   display: flex;
   align-items: center;
+  gap: 8px;
   margin-right: 96px;
 }
 .lib-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid #cfccc2;
-  border-radius: 8px;
-  background: #faf9f6;
-  color: #333;
+  height: 32px;
+  padding: 0 13px;
+  box-sizing: border-box;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 9px;
+  background: #fff;
+  color: #3a3d42;
   font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease,
+    color 0.15s ease;
+}
+.lib-btn svg {
+  flex: 0 0 auto;
 }
 .lib-btn:hover {
-  background: #f0eee8;
+  background: #f6f8fb;
+  border-color: rgba(47, 111, 235, 0.28);
+  color: #2f6feb;
+}
+.lib-btn:active {
+  background: #edf2fa;
+}
+.lib-btn:focus-visible {
+  outline: none;
+  border-color: #2f6feb;
+  box-shadow: 0 0 0 3px rgba(47, 111, 235, 0.14);
 }
 .lib-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: default;
 }
 .lib-btn:disabled:hover {
-  background: #faf9f6;
-}
-.cache-error {
-  position: absolute;
-  top: 44px;
-  right: 104px;
-  max-width: 280px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  background: rgba(200, 60, 60, 0.12);
-  color: #a33;
-  font-size: 11.5px;
-  z-index: 30;
+  background: #fff;
+  border-color: rgba(0, 0, 0, 0.08);
+  color: #3a3d42;
 }
 .lib-btn.primary {
   border-color: #2f6feb;
@@ -428,7 +833,9 @@ defineExpose({ addBooks });
   color: #fff;
 }
 .lib-btn.primary:hover {
-  background: #255dc9;
+  background: #2a63d4;
+  border-color: #2a63d4;
+  box-shadow: 0 4px 12px rgba(47, 111, 235, 0.3);
 }
 .lib-empty {
   flex: 1;
@@ -514,6 +921,11 @@ defineExpose({ addBooks });
 }
 .book-glyph {
   opacity: 0.55;
+}
+.book-cover.is-placeholder {
+  object-fit: contain;
+  padding: 14px;
+  box-sizing: border-box;
 }
 .book-format {
   position: absolute;
@@ -828,5 +1240,495 @@ defineExpose({ addBooks });
   font-size: 15px;
   font-weight: 500;
   box-shadow: 0 12px 34px rgba(47, 111, 235, 0.2);
+}
+.lib-btn.icon-btn {
+  width: 32px;
+  padding: 0;
+  color: #5b6068;
+}
+.lib-btn.icon-btn:hover {
+  color: #2f6feb;
+}
+.lib-btn.icon-btn svg {
+  transition: transform 0.25s ease;
+}
+.lib-btn.icon-btn:hover svg {
+  transform: rotate(45deg);
+}
+.settings-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 28, 45, 0.34);
+  backdrop-filter: blur(2px);
+  animation: info-fade 0.15s ease;
+}
+.settings-card {
+  width: min(780px, 92vw);
+  height: min(540px, 88vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow: 0 24px 60px rgba(20, 30, 55, 0.3);
+}
+.settings-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 22px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+.settings-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #2b2b2b;
+}
+.settings-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #8a8f98;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.settings-close:hover {
+  background: #f1f3f7;
+  color: #333;
+}
+.settings-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.settings-menu {
+  flex: 0 0 132px;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 16px 9px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  background: linear-gradient(180deg, #f7f8fb 0%, #f2f4f8 100%);
+  border-right: 1px solid rgba(0, 0, 0, 0.06);
+}
+.settings-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: #6b7280;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.settings-menu-item:hover {
+  background: #e9edf4;
+  color: #3a3f48;
+}
+.settings-menu-item.active {
+  background: #fff;
+  color: #2f6feb;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(30, 45, 80, 0.1);
+}
+.settings-panel {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  background: #fff;
+}
+.panel-inner {
+  padding: 26px 30px 30px;
+  color: #333;
+}
+.panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 16px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+.panel-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: #24262b;
+}
+.panel-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #8a8f98;
+}
+.panel-block {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 12px;
+  background: #fafbfd;
+}
+.block-text {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.block-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #24262b;
+}
+.block-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #8a8f98;
+}
+.settings-action {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid #2f6feb;
+  border-radius: 8px;
+  background: #2f6feb;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+.settings-action:hover:not(:disabled) {
+  background: #255dc9;
+  box-shadow: 0 3px 10px rgba(47, 111, 235, 0.28);
+}
+.settings-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.settings-action.ghost {
+  border-color: rgba(0, 0, 0, 0.12);
+  background: #fff;
+  color: #4a4f57;
+}
+.settings-action.ghost:hover:not(:disabled) {
+  background: #f6f8fb;
+  border-color: rgba(47, 111, 235, 0.3);
+  color: #2f6feb;
+  box-shadow: none;
+}
+.block-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.block-actions.wide {
+  width: 100%;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+.panel-block.column {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+}
+.block-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #eef2fb;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #5b7fc7;
+  vertical-align: 1px;
+}
+.block-path {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #6f7681;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  word-break: break-all;
+}
+.panel-success {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(40, 150, 90, 0.1);
+  font-size: 12px;
+  color: #2c7a52;
+}
+.panel-error {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(200, 60, 60, 0.09);
+  font-size: 12px;
+  color: #a33;
+}
+.panel-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 16px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #f4f6fa;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #7c828c;
+}
+.panel-note svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: #9aa2ae;
+}
+.about-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 4px 0 16px;
+}
+.about-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  object-fit: cover;
+  box-shadow: 0 4px 14px rgba(47, 111, 235, 0.18);
+}
+.about-name {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.about-app {
+  font-size: 18px;
+  font-weight: 600;
+  color: #2f6feb;
+}
+.about-version {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: 20px;
+  background: #eef2fb;
+  font-size: 11px;
+  color: #5b7fc7;
+}
+.about-desc {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: #55595f;
+}
+.about-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #6b7280;
+}
+.about-list li {
+  position: relative;
+  padding-left: 18px;
+}
+.about-list li::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 7px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #a9c2f0;
+}
+.about-links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+.about-links-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #8a8f98;
+  letter-spacing: 0.04em;
+}
+.about-link-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.about-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 8px;
+  background: #fff;
+  color: #4a4f57;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.about-link:hover {
+  background: #f6f8fb;
+  border-color: rgba(47, 111, 235, 0.3);
+  color: #2f6feb;
+}
+.about-link svg:last-child {
+  color: #a8aeb8;
+  transition: color 0.15s ease;
+}
+.about-link:hover svg:last-child {
+  color: #2f6feb;
+}
+.donate-desc {
+  margin: 0 0 18px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: #55595f;
+}
+.donate-grid {
+  display: flex;
+  justify-content: center;
+  gap: 28px;
+}
+.donate-card {
+  flex: 0 1 40%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.donate-qr {
+  padding: 0;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  max-width: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+  cursor: pointer;
+  box-shadow: 0 3px 12px rgba(30, 45, 80, 0.08);
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.donate-qr:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(30, 45, 80, 0.16);
+}
+.donate-qr img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.update-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 12px;
+  background: #fafbfd;
+}
+.update-icon {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: #eef2fb;
+  color: #5b7fc7;
+}
+.update-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.update-current {
+  font-size: 13px;
+  font-weight: 600;
+  color: #24262b;
+}
+.update-state {
+  font-size: 12px;
+  color: #8a8f98;
+}
+.donate-preview-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 24px 60px rgba(20, 30, 55, 0.34);
+}
+.donate-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 13px;
+  font-weight: 600;
+  color: #2b2b2b;
+}
+.donate-preview-img {
+  width: auto;
+  max-width: 280px;
+  max-height: 62vh;
+  border-radius: 10px;
+}
+.donate-preview-hint {
+  font-size: 12px;
+  color: #8a8f98;
 }
 </style>
