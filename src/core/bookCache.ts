@@ -61,6 +61,36 @@ export async function openBooksCacheDir(): Promise<{ ok: boolean; error?: string
   }
 }
 
+export interface CacheDirRelocateResult {
+  moved: number
+  skipped: number
+  failed: number
+}
+
+export async function currentBooksCacheDir(): Promise<string> {
+  try {
+    return await invoke<string>('books_cache_dir')
+  } catch {
+    return ''
+  }
+}
+
+export async function defaultBooksCacheDir(): Promise<string> {
+  try {
+    return await invoke<string>('default_books_cache_dir_of')
+  } catch {
+    return ''
+  }
+}
+
+export async function setBooksCacheDir(dir: string): Promise<CacheDirRelocateResult> {
+  return await invoke<CacheDirRelocateResult>('set_books_cache_dir', { dir })
+}
+
+export async function moveBooksCacheToDefault(): Promise<CacheDirRelocateResult> {
+  return await invoke<CacheDirRelocateResult>('move_books_cache_to_default')
+}
+
 async function readOriginalBytes(source: string): Promise<Uint8Array | null> {
   const token = `cache-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   try {
