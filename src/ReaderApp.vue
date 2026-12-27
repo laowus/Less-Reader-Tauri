@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+﻿﻿<script setup lang="ts">
 /**
  * ReaderApp —— 独立阅读窗口的主容器组件。
  *
@@ -50,7 +50,7 @@ const cfiTip = ref('')
 // 面板 / 声音列表 / 错误提示 的开关，以及从 useTts 解构出的播放状态与动作。
 const ttsPanelOpen = ref(false)
 const ttsVoiceOpen = ref(false)
-const { ttsVoicesList, ttsVoice, ttsRate, ttsSpeaking, ttsPlaying, ttsError, ttsCurrentText, ttsProgress, ttsRateOptions, ttsReminder, ttsReminderText, startSpeak, pauseSpeak, stopSpeak, speakFromBlock, resumeSpeak, setTtsVoice, setTtsRate, loadSystemVoices, clearReminder } = useTts()
+const { ttsVoicesList, ttsVoice, ttsRate, ttsSpeaking, ttsPlaying, ttsError, ttsCurrentText, ttsProgress, ttsRateOptions, ttsReminder, ttsReminderText, ttsReminderVisible, startSpeak, pauseSpeak, stopSpeak, speakFromBlock, resumeSpeak, setTtsVoice, setTtsRate, loadSystemVoices, clearReminder } = useTts()
 
 /** 当前所选发音人的展示名称，用于朗读面板的“声音”按钮提示。 */
 const ttsVoiceLabel = computed(() => ttsVoicesList.value.find((v) => v.short === ttsVoice.value)?.label ?? '声音')
@@ -82,7 +82,7 @@ function onRateInput(e: Event) {
   setTtsRate(value)
 }
 
-/** 底部工具栏的朗读按钮：正在朗读则暂停；否则打开面板并从头开始朗读。 */
+/** 底部工具栏的朗读按钮：正在朗读则暂停；否则继续朗读已记忆的位置，或从头开始朗读。 */
 function onTtsToggle() {
   if (ttsSpeaking.value) {
     pauseSpeak()
@@ -90,6 +90,11 @@ function onTtsToggle() {
   }
   ttsPanelOpen.value = true
   if (!ttsVoice.value) ttsVoice.value = ttsVoicesList.value[0]?.short ?? ''
+  // 暂停时已记住位置：再次点播放应从该句续读，而不是回到当前页首句重读。
+  if (ttsReminder.value) {
+    void resumeSpeak()
+    return
+  }
   void startSpeak()
 }
 
@@ -261,9 +266,9 @@ function onReaderPointerDown(e?: Event) {
   const inViewer = fromDoc || !!(target && viewer?.contains(target)) || path.some((n) => n === viewer)
   if (!inViewer) return
   const hl = target && (target as Element).closest?.('.hr-hl-now')
-  if (!hl && !ttsSpeaking.value) clearHighlight()
-  // 已停止朗读时，点击正文区域同时清除“回到朗读位置”提示条。
-  if (!ttsSpeaking.value && ttsReminder.value) clearReminder()
+  // 暂停时会记住朗读位置（ttsReminder 有值）：此时点击正文不应清除高亮与记忆，
+  // 以保证暂停后再次播放能从原句续读。仅当没有记忆位置时才清理残留高亮。
+  if (!hl && !ttsSpeaking.value && !ttsReminder.value) clearHighlight()
 }
 
 /** 给某个（可能是内嵌的）文档绑定阅读所需的事件，重复绑定会被 listeningDocs 去重。 */
@@ -740,7 +745,7 @@ onBeforeUnmount(() => {
 
         <!-- 朗读位置提示条：音频暂停/离开后出现，可一键回到朗读位置；朗读进行中不显示关闭按钮，避免丢失朗读位置 -->
         <transition name="tts-slide">
-          <div v-if="ttsReminder && readerReady" class="tts-reminder">
+          <div v-if="ttsReminder && ttsReminderVisible && readerReady" class="tts-reminder">
             <span class="tts-reminder-text" :title="ttsReminderText">
               <span v-if="ttsReminderText" class="tts-reminder-snippet"> 「{{ ttsReminderText.slice(0, 10) }}{{ ttsReminderText.length > 10 ? '…' : '' }}」 </span>
               <span v-else>{{ ttsSpeaking ? '朗读中' : '已记住位置' }}</span>
@@ -811,7 +816,7 @@ onBeforeUnmount(() => {
           @rate-input="onRateInput"
           @voice-click="onVoicePick"
           @speak-from-block="speakFromBlock"
-          @start="startSpeak"
+          @start="onTtsToggle"
           @pause="pauseSpeak"
           @stop="stopSpeak"
         />

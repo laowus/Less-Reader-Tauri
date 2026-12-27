@@ -1557,12 +1557,6 @@ export function pageStartChunk(): SentenceChunk | null {
     const score = useAxis(rr).a;
     if (!candidate || score < candidate.score) candidate = { block, score };
   }
-  console.debug("[tts] start", {
-    scrolled,
-    found: Boolean(candidate),
-    inFrame: inF,
-    score: candidate ? Math.round(candidate.score) : null,
-  });
   // 页框内没有任何块，无法定位朗读起点。
   if (!candidate) return null;
   // 取该页首块的全部文本并规整空白，再拆分为句子。
@@ -1586,11 +1580,6 @@ export function pageStartChunk(): SentenceChunk | null {
       if (anyIn && !startsIn && range) {
         const visible = visibleTextOf(range, frame);
         if (visible) {
-          console.debug("[tts] clip", {
-            sentIndex: i,
-            full: sentences[i].length,
-            visible: visible.length,
-          });
           return {
             block: candidate.block,
             sentIndex: i,
@@ -1759,28 +1748,28 @@ export function clearHighlight() {
 export async function revealBlock(loc: BlockLocation): Promise<Element | null> {
   if (!viewRef.value) return null;
   const index = loc.section >= 0 ? loc.section : 0;
-  const current = sectionIndexOf(rendererDocuments()[0]);
   manualTurnSeq += 1;
   programmaticTurns += 1;
   setTimeout(() => {
     programmaticTurns = Math.max(0, programmaticTurns - 1);
   }, 500);
-  if (current !== index) {
-    try {
-      const target = await viewRef.value.renderer?.goTo?.({
-        index,
-        anchor: (doc: Document) => blockAt(doc, loc.index),
-      });
-      return target ?? null;
-    } catch {
-      return null;
-    }
+  try {
+    await viewRef.value.renderer?.goTo?.({
+      index,
+      anchor: (doc: Document) => blockAt(doc, loc.index),
+    });
+  } catch (e) {
+    return null;
   }
-  const blocks = collectPageBlocks().filter((p) => p.section === index);
-  const target = blocks[Math.min(loc.index, blocks.length - 1)]?.block;
-  if (!target) return null;
-  await followSentence(target, loc.sentIndex ?? 0);
-  return target;
+  // goTo 是异步翻页，其返回值可能是即将渲染、尚未挂载的元素（isConnected 为 false）。
+  // 等页面稳定后，从当前真正渲染的文档中按「章节 + 章节内块序号」精确取已连接的块。
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+  }
+  const sameSection = collectPageBlocks().filter((p) => p.section === index);
+  const exact = sameSection.find((p) => p.index === loc.index);
+  const target = (exact ?? sameSection[0])?.block ?? null;
+  return target && target.isConnected ? target : null;
 }
 
 function blockAt(doc: Document, index: number): Element {

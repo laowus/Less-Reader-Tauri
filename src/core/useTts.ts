@@ -11,9 +11,9 @@ import {
   followSentence,
   goToBlock,
   holdAutoFollow,
-  revealBlock,
   highlightSentence,
   clearHighlight,
+  revealBlock,
   onPageChange,
   pageStartChunk,
   chunksFrom,
@@ -21,7 +21,6 @@ import {
   sentenceOf,
   chapterSentenceStats,
   currentSectionIndex,
-  totalPages,
   turnPage,
   type BlockLocation,
 } from "./useReader";
@@ -117,6 +116,7 @@ export const ttsProgress = ref({ done: 0, total: 0, section: -1 });
 export const ttsPlaying = ref(false);
 export const ttsReminder = ref<BlockLocation | null>(null);
 export const ttsReminderText = ref("");
+export const ttsReminderVisible = ref(false);
 
 let systemFailed = false;
 
@@ -213,6 +213,7 @@ let wantMore = true;
 let speakingBlock: Element | null = null;
 let speakingSentIndex = 0;
 let followPaused = false;
+let dynPos: { section: number; index: number; sentIndex: number; text: string } | null = null;
 let spokenCursor = new WeakMap<Element, number>();
 
 type UnlistenFn = () => void;
@@ -272,17 +273,30 @@ function releasePending() {
 async function markChunk(chunk: Chunk | null, gen: number) {
   if (!chunk) return;
   if (gen !== runGen) return;
-  if (speakingBlock !== chunk.block) speakingBlock = chunk.block;
+  const liveBlock = chunk.block.isConnected ? chunk.block : speakingBlock;
+  // 朗读是动态推进的：每合成一句都要更新「朗读动态位置」。
+  // 块已连接时用 currentBlockInfo 刷新章节/块序号；块已卸载（用户翻页离开）时，
+  // 仍用当前块的增量信息更新句序号与文本，章节/块序号沿用上次有效值。
+  const info = currentBlockInfo(liveBlock);
+  dynPos = {
+    section: info ? info.section : dynPos?.section ?? 0,
+    index: info ? info.index : dynPos?.index ?? 0,
+    sentIndex: chunk.sentIndex,
+    text: chunk.text,
+  };
+  if (!liveBlock || !liveBlock.isConnected) return;
+  if (speakingBlock !== liveBlock) speakingBlock = liveBlock;
   speakingSentIndex = chunk.sentIndex;
-  highlightSentence(chunk.block, chunk.sentIndex);
+  highlightSentence(liveBlock, chunk.sentIndex);
   ttsCurrentText.value = chunk.text;
+  rememberPosition();
   if (followPaused) {
-    if (chunk.block.isConnected) rememberPosition();
     return;
   }
+  ttsReminderVisible.value = false;
   const releaseHold = holdAutoFollow();
   try {
-    await followSentence(chunk.block, chunk.sentIndex);
+    await followSentence(liveBlock, chunk.sentIndex);
   } finally {
     releaseHold();
   }
@@ -347,14 +361,6 @@ async function refillFromPage(): Promise<boolean> {
     });
   };
   const first = takeFresh();
-  console.debug("[tts] refill", {
-    raw: first.length,
-    queue: queue.length,
-    speaking: ttsSpeaking.value,
-    wantMore,
-    page: currentPageIndex(),
-    pages: totalPages(),
-  });
   if (first.length) {
     queue.push(...first);
     return true;
@@ -369,17 +375,12 @@ async function refillFromPage(): Promise<boolean> {
     const after = currentPageIndex();
     if (!queue.length && after === before && atBookEnd()) return false;
     console.debug("[tts] turned", { before, after });
-    const second = takeFresh();
-    if (second.length) {
-      queue.push(...second);
-      return true;
-    }
     const starter = pageStartChunk();
     if (!starter) return false;
-    const fresh = chunksFrom(starter.block, starter.sentIndex);
-    if (!fresh.length) return false;
     speakingBlock = starter.block;
     speakingSentIndex = starter.sentIndex;
+    const fresh = chunksFrom(starter.block, starter.sentIndex);
+    if (!fresh.length) return false;
     queue.push(...fresh);
     return true;
   } finally {
@@ -444,7 +445,6 @@ async function prefetchNext(gen: number) {
       url: base64ToUrl(audioToBase64(payload.audio)),
       id: `tts-${++seq}`,
     };
-    console.debug("[tts] prefetched", { text: chunk.text.slice(0, 16) });
   } catch (e) {
     console.warn("[tts] prefetch failed", e);
   } finally {
@@ -516,7 +516,6 @@ async function requestNext() {
     spokenCursor.set(chunk.block, chunk.sentIndex);
     syncChapterProgress(chunk.block, chunk.sentIndex);
     const { voiceOpt, edgeVoice } = resolveVoice();
-    console.debug("[tts] speak", { id, voice: ttsVoice.value, system: !!voiceOpt?.system });
     // 高亮与自动跟随不阻塞合成链路，把滚动与请求并行，缩短句间延迟。
     void markChunk(chunk, gen);
     if (gen !== runGen) return;
@@ -560,9 +559,15 @@ function playNext() {
   ttsPlaying.value = false;
   requestNext();
 }
-
 function rememberPosition(force = false) {
   if (!force && !ttsSpeaking.value) return;
+  // 优先用「朗读动态位置」：它由每句合成时更新，即便旧页 DOM 已卸载也保持最新，
+  // 保证隔很久再点「回到朗读位置」时，跳回的是当前正在读的句，而非翻页瞬间的旧句。
+  if (dynPos) {
+    ttsReminder.value = { ...dynPos };
+    ttsReminderText.value = dynPos.text || ttsCurrentText.value;
+    return;
+  }
   const block = speakingBlock ?? (queue[0]?.block ?? null);
   if (!block || !block.isConnected) return;
   const info = currentBlockInfo(block);
@@ -579,16 +584,32 @@ function rememberPosition(force = false) {
 export function clearReminder() {
   ttsReminder.value = null;
   ttsReminderText.value = "";
+  ttsReminderVisible.value = false;
 }
 
 export function handleManualPageChange() {
   if (followPaused) return;
-  const active = speakingBlock && speakingBlock.isConnected;
-  if (!active && !ttsReminder.value) return;
+  const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
+  if (!block) {
+    // 朗读块所在页已被翻走（旧页 DOM 卸载，常见于翻到其他章节），
+    // 朗读内容必然不在当前页，进入暂停跟随并显示「回到朗读位置」。
+    if (ttsSpeaking.value && wantMore) {
+      followPaused = true;
+      cancelFollow();
+      ttsReminderVisible.value = true;
+    }
+    return;
+  }
+  // 朗读块仍在当前可视区域内，说明朗读内容没被翻走，无需提示条。
+  const rr = block.getBoundingClientRect();
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const stillVisible = rr.height > 0 && rr.width > 0 && rr.bottom > 0 && rr.top < vh && rr.right > 0 && rr.left < vw;
   rememberPosition(true);
   if (ttsSpeaking.value && wantMore) {
     followPaused = true;
     cancelFollow();
+    ttsReminderVisible.value = !stillVisible;
   }
 }
 
@@ -597,22 +618,34 @@ export async function resumeSpeak() {
   const text = loc?.text ?? "";
   clearReminder();
   followPaused = false;
-  const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
-  if (ttsSpeaking.value && wantMore && block) {
-    const sent = speakingSentIndex;
-    highlightSentence(block, sent);
-    await followSentence(block, sent);
+  if (ttsSpeaking.value && wantMore) {
+    // 仍在朗读：手动翻页离开后，需要真正把视口导航回朗读句所在块，
+    // 再高亮记忆句，而不是仅在（可能已离屏的）旧块上重画高亮。
+    if (loc) {
+      const target = await revealBlock(loc);
+      if (target && target.isConnected) {
+        // 跳回后队列里可能残留旧页/旧章节的块实例（跨章时其 sentIndex 与新块不对应）。
+        // 清空待读队列与预取，并把朗读基准对齐到跳回的块与句，后续由 refillFromPage 续取。
+        queue = [];
+        if (prefetch) {
+          URL.revokeObjectURL(prefetch.url);
+          prefetch = null;
+        }
+        speakingBlock = target;
+        speakingSentIndex = loc.sentIndex ?? 0;
+        highlightSentence(target, loc.sentIndex ?? 0);
+        await followSentence(target, loc.sentIndex ?? 0);
+        return;
+      }
+    }
+    const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
+    if (block) {
+      highlightSentence(block, speakingSentIndex);
+      await followSentence(block, speakingSentIndex);
+    }
     return;
   }
-  if (loc) {
-    const target = await revealBlock(loc);
-    if (target && target.isConnected) {
-      const sent = loc.sentIndex ?? 0;
-      highlightSentence(target, sent);
-      await followSentence(target, sent);
-      return;
-    }
-  }
+  // 已暂停/停止：从记忆的句子位置重新合成并播放，而不是只做高亮。
   await speakFromLocation(loc, text);
 }
 
@@ -664,10 +697,13 @@ async function speakFromLocation(loc: BlockLocation | null, text: string) {
   ttsProgress.value = { done: 0, total: 0, section: -1 };
   ttsError.value = "";
   syncChapterProgress(block, startSent);
-  // 跨页句只读本页可见片段：将此片段作为首个待读项入队，
-  // 后续句子从该句的下一句继续，避免再合成上一页那部分内容。
+  // 起点句统一入队：跨页句用本页可见片段，整句则用原文，
+  // 后续句子由 refillFromPage 从「该句 + 1」继续，保证不漏读首句。
   if (clipText) {
     queue.push({ block, sentIndex: startSent, text: clipText });
+  } else {
+    const line = sentenceOf(block, startSent);
+    if (line) queue.push({ block, sentIndex: startSent, text: line });
   }
   ttsCurrentText.value = text || clipText || blockText(block);
   wantMore = true;
@@ -706,7 +742,7 @@ export function pauseSpeak() {
   activeId = null;
   audio?.pause();
   rememberPosition(true);
-  clearHighlight();
+  ttsReminderVisible.value = false;
 }
 
 /**
@@ -855,10 +891,10 @@ export function setTtsRate(r: string) {
 
 export function useTts() {
   const offPageChange = onPageChange((page, programmatic) => {
+    console.debug("[tts] onPageChange", { page, programmatic, followPaused, speaking: ttsSpeaking.value, hasReminder: !!ttsReminder.value, hasBlock: !!speakingBlock });
     if (programmatic) return;
     if (followPaused) return;
     if (!speakingBlock && !ttsSpeaking.value && !ttsReminder.value) return;
-    console.debug("[tts] manual page change, remember and pause follow", page);
     handleManualPageChange();
   });
   onBeforeUnmount(() => {
@@ -879,6 +915,7 @@ export function useTts() {
     ttsRateOptions,
     ttsReminder,
     ttsReminderText,
+    ttsReminderVisible,
     startSpeak,
     pauseSpeak,
     stopSpeak,
