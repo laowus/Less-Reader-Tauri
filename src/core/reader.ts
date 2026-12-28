@@ -303,6 +303,8 @@ export function readerCssFor(scrolled: boolean, style?: ReaderStyle): string {
   p { text-indent: ${s.textIndent}em !important; }
 
   a:link { color: ${s.fontColor}; text-decoration: underline; opacity: 0.85; }
+
+  :root { --overlayer-highlight-opacity: 0.75; }
 `;
   const scrollCss = scrolled
     ? "\n  html, body { scrollbar-width: none !important; }\n  ::-webkit-scrollbar { width: 0 !important; height: 0 !important; }"

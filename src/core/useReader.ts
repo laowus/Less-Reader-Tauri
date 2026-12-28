@@ -735,6 +735,7 @@ export async function openBook(
     viewResizeObserver.observe(host);
 
     view.addEventListener("relocate", onRelocate);
+    view.addEventListener("draw-annotation", onDrawAnnotation as EventListener);
     const htmlBook = isHtmlPath(file.name) ? await makeHtmlFromFile(file) : null;
     await view.open((htmlBook ?? file) as File | Blob | string | BookLike);
 
@@ -1064,11 +1065,7 @@ export async function goToBlock(loc: BlockLocation): Promise<Element | null> {
   if (!view) return null;
   const index = loc.section >= 0 ? loc.section : 0;
   const anchor = (doc: Document) => {
-    const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR));
-    if (!list.length) return doc.body;
-    const nonEmpty = list.filter((b) =>
-      (b.textContent ?? "").replace(/\s+/g, " ").trim(),
-    );
+    const nonEmpty = nonEmptyBlocks(doc);
     return nonEmpty[Math.min(loc.index, nonEmpty.length - 1)] ?? doc.body;
   };
   const current = sectionIndexOf(rendererDocuments()[0]);
@@ -1190,13 +1187,54 @@ export async function goToFraction(fraction: number) {
 
 const BLOCK_SELECTOR = "p, li, blockquote, dd, h1, h2, h3, h4, h5, h6, div";
 const HL_ATTR = "data-hreader-hl";
+const HL_COLOR = "rgba(52, 136, 245, 0.8)";
+
+type ViewWithAnnotations = {
+  getCFI?: (index: number, range: Range) => string;
+  addAnnotation?: (annotation: { value: string }) => Promise<unknown>;
+  deleteAnnotation?: (annotation: { value: string }) => Promise<unknown>;
+};
+
+type DrawAnnotationDetail = {
+  draw?: (fn: unknown, opts?: { color?: string }) => unknown;
+  annotation?: { value?: string };
+  doc?: Document;
+  range?: Range;
+};
+
+let lastTtsCfi: string | null = null;
+
+function onDrawAnnotation(e: Event) {
+  const detail = (e as CustomEvent<DrawAnnotationDetail>).detail;
+  if (!detail?.range || typeof detail.draw !== "function") return;
+  const value = detail.annotation?.value ?? "";
+  if (!lastTtsCfi || value !== lastTtsCfi) return;
+  void import("foliate-js/overlayer.js").then(({ Overlayer }) => {
+    detail.draw?.(Overlayer.highlight, { color: HL_COLOR });
+  });
+}
 const SENT_SPLIT =
   /[^。！？…!?；;\n]+[。！？…!?；;\n]+[”’」』）)》】"'\)\]]*|[^。！？…!?；;\n]+/g;
 const SENT_PUNCT_ONLY =
   /^[\s。！？…!?；;，、：:—”’「」『』（）()《》【】"'\-]*$/;
 
-function splitSentences(text: string): string[] {
-  const parts = text.match(SENT_SPLIT) ?? [];
+let sentenceSegmenter: IntlSegmenterInstance | null | undefined;
+
+function getSentenceSegmenter(): IntlSegmenterInstance | null {
+  if (sentenceSegmenter !== undefined) return sentenceSegmenter;
+  try {
+    const ctor = (Intl as unknown as { Segmenter?: IntlSegmenterConstructor })
+      .Segmenter;
+    sentenceSegmenter = ctor
+      ? new ctor(undefined, { granularity: "sentence" })
+      : null;
+  } catch {
+    sentenceSegmenter = null;
+  }
+  return sentenceSegmenter;
+}
+
+function mergeSentenceParts(parts: string[]): string[] {
   const out: string[] = [];
   for (const part of parts) {
     const t = part.trim();
@@ -1209,6 +1247,20 @@ function splitSentences(text: string): string[] {
     out.push(part);
   }
   return out;
+}
+
+function splitSentences(text: string): string[] {
+  const segmenter = getSentenceSegmenter();
+  if (segmenter) {
+    try {
+      const parts: string[] = [];
+      for (const seg of segmenter.segment(text)) parts.push(seg.segment);
+      if (parts.length) return mergeSentenceParts(parts);
+    } catch {
+      /* Segmenter 异常时回退到正则切分 */
+    }
+  }
+  return mergeSentenceParts(text.match(SENT_SPLIT) ?? []);
 }
 
 export interface SentenceChunk {
@@ -1238,17 +1290,36 @@ function collectBlocks(): Element[] {
   return collectPageBlocks().map((p) => p.block);
 }
 
+function blockText(block: Element): string {
+  return (block.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+function isContainerBlock(el: Element): boolean {
+  return Boolean(
+    el.querySelector(
+      ":scope > :is(p, li, blockquote, dd, h1, h2, h3, h4, h5, h6, div)",
+    ),
+  );
+}
+
+function nonEmptyBlocks(doc: Document): Element[] {
+  const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR)).filter(
+    (b) => !isContainerBlock(b),
+  );
+  const filtered = list.filter((b) => blockText(b));
+  if (filtered.length) return filtered;
+  return doc.body && blockText(doc.body) ? [doc.body] : [];
+}
+
 function collectPageBlocks(): PageBlock[] {
   const contents = rendererDocuments();
   const out: PageBlock[] = [];
   for (const doc of contents) {
     const section = sectionIndexOf(doc);
-    const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR));
-    if (!list.length) list.push(doc.body);
+    const list = nonEmptyBlocks(doc);
     let index = 0;
     for (const block of list) {
-      const raw = (block.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (raw) out.push({ block, section, index: index++ });
+      out.push({ block, section, index: index++ });
     }
   }
   return out;
@@ -1265,55 +1336,62 @@ function sectionIndexOf(doc: Document): number {
 }
 
 export function currentBlockInfo(block: Element | null): PageBlock | null {
-  if (!block || !block.isConnected) return null;
   return collectPageBlocks().find((p) => p.block === block) ?? null;
 }
 
-function locateSentence(block: Element, sentence: string): Range | null {
-  const doc = block.ownerDocument;
-  if (!block.getBoundingClientRect().width) return null;
-  const needle = sentence.trim();
-  if (!needle) return null;
-
-  const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+function flattenBlock(block: Element): { text: string; map: { node: Text; offset: number }[] } | null {
+  const walker = block.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
   const nodes: Text[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     if ((n as Text).nodeValue) nodes.push(n as Text);
   }
   if (!nodes.length) return null;
+  let text = "";
+  const map: { node: Text; offset: number }[] = [];
+  let pendingSpace = false;
+  for (const node of nodes) {
+    const v = node.nodeValue ?? "";
+    for (let i = 0; i < v.length; i += 1) {
+      const ch = v[i];
+      if (/\s/.test(ch)) { pendingSpace = true; continue; }
+      if (pendingSpace && text.length) {
+        map.push({ node, offset: i });
+        text += " ";
+      }
+      pendingSpace = false;
+      map.push({ node, offset: i });
+      text += ch;
+    }
+  }
+  if (!text) return null;
+  return { text, map };
+}
 
-  const joined = nodes.map((n) => n.nodeValue ?? "").join("");
+function locateSentence(block: Element, sentence: string): Range | null {
+  const doc = block.ownerDocument;
+  if (!block.getBoundingClientRect().width) return null;
+  const needle = sentence.replace(/\s+/g, " ").trim();
+  if (!needle) return null;
+  const flat = flattenBlock(block);
+  if (!flat) return null;
+  const joined = flat.text;
   let found = joined.indexOf(needle);
+  let endLen = needle.length;
   if (found < 0) {
     for (let len = Math.min(20, needle.length); len >= 4; len -= 2) {
       found = joined.indexOf(needle.slice(0, len));
-      if (found >= 0) break;
+      if (found >= 0) { endLen = len; break; }
     }
   }
   if (found < 0) return null;
-
-  const locate = (pos: number) => {
-    let acc = 0;
-    for (const node of nodes) {
-      const len = (node.nodeValue ?? "").length;
-      if (pos <= acc + len) return { node, offset: pos - acc };
-      acc += len;
-    }
-    const last = nodes[nodes.length - 1];
-    return { node: last, offset: (last.nodeValue ?? "").length };
-  };
-
-  const from = locate(found);
-  const to = locate(
-    found +
-      (joined.startsWith(needle, found)
-        ? needle.length
-        : Math.min(20, needle.length)),
-  );
+  const at = (pos: number) => flat.map[Math.min(pos, flat.map.length - 1)];
+  const from = at(found);
+  const to = at(found + endLen - 1);
+  if (!from || !to) return null;
   const range = doc.createRange();
   try {
     range.setStart(from.node, from.offset);
-    range.setEnd(to.node, to.offset);
+    range.setEnd(to.node, to.offset + 1);
     return range.getClientRects().length ? range : null;
   } catch {
     return null;
@@ -1532,11 +1610,8 @@ export function pageStartChunk(): SentenceChunk | null {
   // 收集正文里的全部文本块（按文档顺序排列），是后续筛查的候选池。
   const blocks = collectBlocks();
   if (!blocks.length) return null;
-  const r = getRendererView();
   // 页框：由渲染器当前的起始位置、单页尺寸、总页数推导，决定「哪片区域算当前页」。
   let frame = pageFrame();
-  // scrolled 表示分页器是否处于滚动模式，仅用于日志定位。
-  const scrolled = r?.scrolled ?? false;
   // 统计页框内可见的块数量，用于判断页框估算是否可靠。
   const inF = blocks.filter((b) => {
     const rr = b.getBoundingClientRect();
@@ -1717,9 +1792,7 @@ export function chapterSentenceStats(
 ): ChapterSentenceStats {
   if (!block || !block.isConnected) return { total: 0, before: 0 };
   const doc = block.ownerDocument;
-  const blocks = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR)).filter(
-    (b) => (b.textContent ?? "").replace(/\s+/g, " ").trim(),
-  );
+  const blocks = nonEmptyBlocks(doc);
   const target = blocks.indexOf(block);
   let total = 0;
   let before = 0;
@@ -1734,6 +1807,11 @@ export function chapterSentenceStats(
 }
 
 export function clearHighlight() {
+  const view = viewRef.value as unknown as ViewWithAnnotations | null;
+  if (view?.deleteAnnotation && lastTtsCfi) {
+    void view.deleteAnnotation({ value: lastTtsCfi }).catch(() => {});
+  }
+  lastTtsCfi = null;
   for (const doc of rendererDocuments()) {
     doc.querySelectorAll(`[${HL_ATTR}]`).forEach((el) => {
       const parent = el.parentNode;
@@ -1743,6 +1821,21 @@ export function clearHighlight() {
       parent.normalize();
     });
   }
+}
+
+function tryOverlayerHighlight(section: number, range: Range): boolean {
+  const view = viewRef.value as unknown as ViewWithAnnotations | null;
+  if (!view?.addAnnotation || !view.getCFI || section < 0) return false;
+  let cfi: string;
+  try {
+    cfi = view.getCFI(section, range);
+  } catch {
+    return false;
+  }
+  if (!cfi) return false;
+  lastTtsCfi = cfi;
+  void view.addAnnotation({ value: cfi }).catch(() => {});
+  return true;
 }
 
 export async function revealBlock(loc: BlockLocation): Promise<Element | null> {
@@ -1773,34 +1866,90 @@ export async function revealBlock(loc: BlockLocation): Promise<Element | null> {
 }
 
 function blockAt(doc: Document, index: number): Element {
-  const list = Array.from(doc.body.querySelectorAll(BLOCK_SELECTOR));
-  const nonEmpty = list.filter((b) =>
-    (b.textContent ?? "").replace(/\s+/g, " ").trim(),
-  );
+  const nonEmpty = nonEmptyBlocks(doc);
   return nonEmpty[Math.min(index, nonEmpty.length - 1)] ?? doc.body;
 }
 
-export function highlightSentence(block: Element | null, sentIndex: number) {
+export function blockByIndex(section: number, index: number): Element | null {
+  const contents = rendererDocuments();
+  const list = contents.map((doc) => ({ doc, section: sectionIndexOf(doc) }));
+  const target = section >= 0 ? list.find((x) => x.section === section) : list[0];
+  if (!target) return null;
+  const el = blockAt(target.doc, index);
+  return el && el.isConnected ? el : null;
+}
+
+export function highlightSentence(block: Element | null, sentIndex: number, clipText?: string) {
   clearHighlight();
   if (!block || !block.isConnected) return;
-  const sentence = sentenceOf(block, sentIndex);
-  if (!sentence) return;
-  const range = locateSentence(block, sentence);
-  if (!range) return;
+  const raw = clipText && clipText.trim() ? clipText : sentenceOf(block, sentIndex);
+  if (!raw) { console.warn("[hl] no sentence", { sentIndex }); return; }
+  const range = locateSentence(block, raw);
+  if (!range) { console.warn("[hl] locate failed", { sentIndex, text: raw.slice(0, 40) }); return; }
+  const section = sectionIndexOf(block.ownerDocument);
+  const resulting = tryOverlayerHighlight(section, range);
+  if (resulting) {
+    console.warn("[hl] ok(overlayer)", { sentIndex, cfi: lastTtsCfi });
+    return;
+  }
+  const doc = block.ownerDocument;
+  const spans: HTMLElement[] = [];
   try {
-    const span = block.ownerDocument.createElement("span");
+    const span = doc.createElement("span");
     span.className = "hr-hl-now";
     span.setAttribute(HL_ATTR, "now");
     range.surroundContents(span);
+    spans.push(span);
   } catch {
-    /* 跨节点时忽略 */
+    /* 跨节点/夹元素时 surroundContents 抛异常，改用逐文本节点分段包裹 */
+    const pieces = splitRangeByText(range);
+    for (const r of pieces) {
+      const span = doc.createElement("span");
+      span.className = "hr-hl-now";
+      span.setAttribute(HL_ATTR, "now");
+      try {
+        r.surroundContents(span);
+        spans.push(span);
+      } catch {
+        /* 单个片段仍失败则跳过 */
+      }
+    }
   }
+  if (!spans.length) { console.warn("[hl] surround failed", { sentIndex, text: raw.slice(0, 40) }); return; }
+  const inBody = spans.every((s) => doc.body.contains(s));
+  const bg = doc.defaultView ? doc.defaultView.getComputedStyle(spans[0]).backgroundColor : "n/a";
+  console.warn("[hl] ok", { sentIndex, spans: spans.length, inBody, bg, rects: range.getClientRects().length });
 }
 
-function sentenceRect(block: Element, sentIndex: number): DOMRect | null {
-  const sentence = sentenceOf(block, sentIndex);
-  if (!sentence) return null;
-  const range = locateSentence(block, sentence);
+function splitRangeByText(range: Range): Range[] {
+  const root = range.commonAncestorContainer;
+  const doc = range.startContainer.ownerDocument ?? (root as Document);
+  const walker = doc.createTreeWalker(
+    root.nodeType === Node.TEXT_NODE ? root.parentNode ?? root : root,
+    NodeFilter.SHOW_TEXT,
+  );
+  const out: Range[] = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const t = n as Text;
+    if (!range.intersectsNode(t)) continue;
+    const start = t === range.startContainer ? range.startOffset : 0;
+    const end = t === range.endContainer ? range.endOffset : (t.nodeValue ?? "").length;
+    if (end <= start) continue;
+    const piece = doc.createRange();
+    try {
+      piece.setStart(t, start);
+      piece.setEnd(t, end);
+      out.push(piece);
+    } catch {
+      /* 越界偏移忽略 */
+    }
+  }
+  return out;
+}
+function sentenceRect(block: Element, sentIndex: number, clipText?: string): DOMRect | null {
+  const raw = clipText && clipText.trim() ? clipText : sentenceOf(block, sentIndex);
+  if (!raw) return null;
+  const range = locateSentence(block, raw);
   if (!range) return null;
   const size =
     (getRendererView() as unknown as { viewSize?: number })?.viewSize ||
@@ -1875,7 +2024,7 @@ function columnBounds(): ColumnBounds | null {
     : { left: 0, right: size - margin, top: 0, bottom: winH };
 }
 
-export async function followSentence(block: Element, sentIndex: number) {
+export async function followSentence(block: Element, sentIndex: number, clipText?: string) {
   if (!block.isConnected) return;
   if (followLock) await followLock;
   const seqAtStart = manualTurnSeq;
@@ -1896,7 +2045,7 @@ export async function followSentence(block: Element, sentIndex: number) {
     if (!r) return;
     if (r.scrolled) {
       const rect =
-        sentenceRect(block, sentIndex) ?? block.getBoundingClientRect();
+        sentenceRect(block, sentIndex, clipText) ?? block.getBoundingClientRect();
       if (!rect.width) return;
       const current = r.containerPosition ?? 0;
       programmaticTurns += 1;

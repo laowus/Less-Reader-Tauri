@@ -1,4 +1,4 @@
-﻿﻿<script setup lang="ts">
+﻿﻿﻿<script setup lang="ts">
 /**
  * ReaderApp —— 独立阅读窗口的主容器组件。
  *
@@ -529,7 +529,17 @@ function syncPageText() {
     pageText.value = ''
     return
   }
-  const { page, pages } = pagePair()
+  let page = 0
+  let pages = 0
+  try {
+    const pair = pagePair()
+    page = pair.page
+    pages = pair.pages
+  } catch {
+    // paginator 的 overlayer 等内部结构在渲染早期可能尚未就绪，
+    // 此时读取页码会抛错；静默跳过，等下一轮 tick 再刷新即可。
+    return
+  }
   pageText.value = pages > 0 ? `${page} / ${pages}` : ''
 }
 

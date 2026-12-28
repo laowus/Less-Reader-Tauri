@@ -83,3 +83,26 @@ declare module 'foliate-js/epubcfi.js' {
     toIndex(parts: { index: number }[]): number
   }
 }
+
+declare module 'foliate-js/overlayer.js' {
+  export class Overlayer {
+    static highlight(rects: DOMRect[], options?: { color?: string; [key: string]: unknown }): Element
+    static outline(rects: DOMRect[], options?: { color?: string; [key: string]: unknown }): Element
+    static underline(rects: DOMRect[], options?: { color?: string; [key: string]: unknown }): Element
+    static squiggly(rects: DOMRect[], options?: { color?: string; [key: string]: unknown }): Element
+  }
+}
+
+interface IntlSegmentData {
+  segment: string
+  index: number
+  input: string
+}
+
+interface IntlSegmenterInstance {
+  segment(input: string): Iterable<IntlSegmentData>
+}
+
+interface IntlSegmenterConstructor {
+  new (locales?: string | string[], options?: { granularity: 'sentence' | 'word' | 'grapheme' }): IntlSegmenterInstance
+}

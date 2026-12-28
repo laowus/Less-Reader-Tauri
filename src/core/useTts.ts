@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+﻿import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { onBeforeUnmount, ref } from "vue";
 import { audioToBase64, fetchEdgeSpeechCached } from "./edgeTts";
@@ -6,6 +6,7 @@ import {
   adjacentBlock,
   atBookEnd,
   cancelFollow,
+  blockByIndex,
   currentBlockInfo,
   currentPageIndex,
   followSentence,
@@ -194,6 +195,7 @@ export function friendlyError(raw: string): string {
 
 interface Chunk {
   block: Element;
+  clip?: boolean;
   sentIndex: number;
   text: string;
 }
@@ -270,10 +272,21 @@ function releasePending() {
   prefetching = false;
 }
 
+function resolveLiveBlock(chunk: Chunk): Element | null {
+  if (chunk.block && chunk.block.isConnected) return chunk.block;
+  const section = dynPos?.section ?? -1;
+  const index = dynPos?.index ?? -1;
+  if (section >= 0 && index >= 0) {
+    const el = blockByIndex(section, index);
+    if (el) return el;
+  }
+  return speakingBlock && speakingBlock.isConnected ? speakingBlock : chunk.block;
+}
+
 async function markChunk(chunk: Chunk | null, gen: number) {
   if (!chunk) return;
   if (gen !== runGen) return;
-  const liveBlock = chunk.block.isConnected ? chunk.block : speakingBlock;
+  const liveBlock = resolveLiveBlock(chunk);
   // 朗读是动态推进的：每合成一句都要更新「朗读动态位置」。
   // 块已连接时用 currentBlockInfo 刷新章节/块序号；块已卸载（用户翻页离开）时，
   // 仍用当前块的增量信息更新句序号与文本，章节/块序号沿用上次有效值。
@@ -284,10 +297,13 @@ async function markChunk(chunk: Chunk | null, gen: number) {
     sentIndex: chunk.sentIndex,
     text: chunk.text,
   };
-  if (!liveBlock || !liveBlock.isConnected) return;
+  if (!liveBlock || !liveBlock.isConnected) {
+    console.warn("[tts] no live block for highlight", { sentIndex: chunk.sentIndex });
+    return;
+  }
   if (speakingBlock !== liveBlock) speakingBlock = liveBlock;
   speakingSentIndex = chunk.sentIndex;
-  highlightSentence(liveBlock, chunk.sentIndex);
+  highlightSentence(liveBlock, chunk.sentIndex, chunk.clip ? chunk.text : undefined);
   ttsCurrentText.value = chunk.text;
   rememberPosition();
   if (followPaused) {
@@ -296,7 +312,7 @@ async function markChunk(chunk: Chunk | null, gen: number) {
   ttsReminderVisible.value = false;
   const releaseHold = holdAutoFollow();
   try {
-    await followSentence(liveBlock, chunk.sentIndex);
+    await followSentence(liveBlock, chunk.sentIndex, chunk.clip ? chunk.text : undefined);
   } finally {
     releaseHold();
   }
@@ -379,6 +395,13 @@ async function refillFromPage(): Promise<boolean> {
     if (!starter) return false;
     speakingBlock = starter.block;
     speakingSentIndex = starter.sentIndex;
+    if (starter.clip && starter.text) {
+      queue.push({ block: starter.block, sentIndex: starter.sentIndex, text: starter.text, clip: true });
+      const fresh = chunksFrom(starter.block, starter.sentIndex + 1);
+      if (!fresh.length && !queue.length) return false;
+      queue.push(...fresh);
+      return true;
+    }
     const fresh = chunksFrom(starter.block, starter.sentIndex);
     if (!fresh.length) return false;
     queue.push(...fresh);
