@@ -1367,6 +1367,27 @@ function flattenBlock(block: Element): { text: string; map: { node: Text; offset
   return { text, map };
 }
 
+function normalizeForMatch(s: string): { text: string; pos: number[] } {
+  let text = "";
+  const pos: number[] = [];
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (/\s/.test(ch)) continue;
+    const c = ch
+      .replace(/[\u2018\u2019\u2032]/g, "'")
+      .replace(/[\u201c\u201d\u2033]/g, '"')
+      .replace(/[\u2013\u2014\u2015]/g, "-")
+      .replace(/\u3002/g, ".")
+      .replace(/\uff0c/g, ",")
+      .replace(/[\u3001\uff1b\uff1a]/g, ",")
+      .replace(/[\uff01]/g, "!")
+      .replace(/[\uff1f]/g, "?");
+    text += c;
+    pos.push(i);
+  }
+  return { text, pos };
+}
+
 function locateSentence(block: Element, sentence: string): Range | null {
   const doc = block.ownerDocument;
   if (!block.getBoundingClientRect().width) return null;
@@ -1378,9 +1399,14 @@ function locateSentence(block: Element, sentence: string): Range | null {
   let found = joined.indexOf(needle);
   let endLen = needle.length;
   if (found < 0) {
-    for (let len = Math.min(20, needle.length); len >= 4; len -= 2) {
-      found = joined.indexOf(needle.slice(0, len));
-      if (found >= 0) { endLen = len; break; }
+    const flatN = normalizeForMatch(joined);
+    const needleN = normalizeForMatch(needle).text;
+    if (needleN) {
+      const nf = flatN.text.indexOf(needleN);
+      if (nf >= 0) {
+        found = flatN.pos[nf];
+        endLen = flatN.pos[nf + needleN.length - 1] - found + 1;
+      }
     }
   }
   if (found < 0) return null;

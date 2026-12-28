@@ -159,6 +159,14 @@ function pickFallbackVoice(sysLang: string): string {
   return want;
 }
 
+function isUnspeakable(text: string): boolean {
+  const t = (text ?? "").trim();
+  if (!t) return true;
+  // 去掉所有非文字内容（标点、符号、空白）后没有任何字母/汉字/数字，
+  // 说明这句话只有省略号、问号、引号等，朗读无意义，直接跳过。
+  return !t.replace(/[\p{P}\p{S}\s]/gu, "").length;
+}
+
 export function friendlyError(raw: string): string {
   const text = String(raw ?? "").trim();
   if (!text) return "朗读出错，请稍后重试";
@@ -438,6 +446,8 @@ async function prefetchNext(gen: number) {
     if (gen !== runGen || !queue.length) return;
   }
   const chunk = queue[0];
+  // 队首是纯标点/符号句时无需预取，交给主循环跳过并推进到下一句。
+  if (isUnspeakable(chunk.text)) return;
   prefetching = true;
   try {
     const { voiceOpt, edgeVoice } = resolveVoice();
@@ -527,6 +537,16 @@ async function requestNext() {
         return;
       }
       if (gen !== runGen) return;
+      continue;
+    }
+    // 纯标点/符号句（如「……」「？！」）朗读无意义，跳过不进合成，避免后端报错。
+    if (isUnspeakable(chunk.text)) {
+      if (prefetch && prefetch.chunk === chunk) {
+        URL.revokeObjectURL(prefetch.url);
+        prefetch = null;
+      }
+      spokenCursor.set(chunk.block, chunk.sentIndex);
+      syncChapterProgress(chunk.block, chunk.sentIndex);
       continue;
     }
     // 主流程抢到了队首句，说明正在进行的预取结果已过时，释放避免错播。
