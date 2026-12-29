@@ -484,16 +484,22 @@ function installerFileName(): string {
   return `update-${release.value?.version ?? "latest"}.exe`;
 }
 
+async function launchInstaller(path: string): Promise<boolean> {
+  try {
+    await invoke("launch_installer", { path });
+    return true;
+  } catch (e) {
+    downloadState.value = "failed";
+    downloadError.value = `安装包已下载，但启动安装程序失败：${String(e)}`;
+    return false;
+  }
+}
+
 async function downloadUpdate() {
   if (!release.value) return;
   if (downloadState.value === "downloading") return;
   if (downloadState.value === "done" && downloadedPath.value) {
-    try {
-      await invoke("launch_installer", { path: downloadedPath.value });
-    } catch (e) {
-      downloadState.value = "failed";
-      downloadError.value = String(e);
-    }
+    await launchInstaller(downloadedPath.value);
     return;
   }
   const primary = release.value.url || RELEASE_PAGE;
@@ -510,6 +516,7 @@ async function downloadUpdate() {
     downloadedPath.value = path;
     downloadPercent.value = 100;
     downloadState.value = "done";
+    await launchInstaller(path);
   } catch (e) {
     downloadState.value = "failed";
     downloadError.value = String(e);
@@ -1016,10 +1023,14 @@ defineExpose({ addBooks });
                     <button
                       v-if="updateStatus === 'available'"
                       class="settings-action"
+                      :disabled="downloadState === 'downloading'"
                       @click="downloadUpdate"
                     >
                       <Download :size="14" />
-                      <span>下载安装</span>
+                      <span v-if="downloadState === 'idle'">下载安装</span>
+                      <span v-else-if="downloadState === 'downloading'">下载中 {{ downloadPercent }}%</span>
+                      <span v-else-if="downloadState === 'done'">打开安装包</span>
+                      <span v-else>重试下载</span>
                     </button>
                     <button
                       class="settings-action"
@@ -1043,7 +1054,7 @@ defineExpose({ addBooks });
                 <div class="panel-note">
                   <Info :size="13" />
                   <span v-if="updateStatus === 'available'">
-                    点击「下载安装」将在后台下载最新安装包，完成后点击「打开安装包」即可开始升级。若下载失败，可<button class="update-link" @click="openDownloadPage">改用浏览器下载</button>。
+                    点击「下载安装」将在后台下载最新安装包，下载完成后会自动弹出安装程序，按提示完成升级即可。若下载失败，可<button class="update-link" @click="openDownloadPage">改用浏览器下载</button>。
                   </span>
                   <span v-else>
                     更新信息来源于 GitHub Releases，如果检查失败，你也可以前往开源仓库手动查看。
