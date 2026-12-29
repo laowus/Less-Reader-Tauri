@@ -315,6 +315,10 @@ const revokeCover = () => {
 let programmaticTurns = 0;
 let autoFollowHold = 0;
 let manualTurnSeq = 0;
+// 最近一次「用户手动翻页」的时间戳。轮询（300ms）与事件之间存在时间差，
+// 用它来判定本次页变化是否确由用户发起：用户刚手动翻过页时，
+// 即便自动跟随的 programmaticTurns/autoFollowHold 尚未清零，也应认作手动。
+let lastManualTurnAt = 0;
 let lastRelocatedPage = 0;
 let pageWatchTimer: ReturnType<typeof setInterval> | null = null;
 const pageChangeListeners = new Set<
@@ -330,7 +334,11 @@ export function onPageChange(
 
 function emitPageChange(page: number) {
   if (page === lastRelocatedPage) return;
-  const programmatic = programmaticTurns > 0 || autoFollowHold > 0;
+  // 用户刚手动翻过页（800ms 内）时，优先认定为手动：
+  // 轮询与事件有时间差，此刻 programmaticTurns/autoFollowHold 可能尚未清零，
+  // 若只按它们判断，会把手动翻页误判成程序翻页，提示条就漏显示了。
+  const recentManual = Date.now() - lastManualTurnAt < 800;
+  const programmatic = !recentManual && (programmaticTurns > 0 || autoFollowHold > 0);
   lastRelocatedPage = page;
   for (const fn of pageChangeListeners) {
     try {
@@ -1022,14 +1030,30 @@ export async function turnPage(next: boolean, programmatic = false) {
   if (pdfMode.value) {
     if (!pdfRenderer) return;
     if (programmatic) programmaticTurns += 1;
-    else manualTurnSeq += 1;
+    else {
+      // 手动翻页是用户的明确意图：清掉自动跟随残留的程序标记，
+      // 否则若此时恰处在朗读自动跟随的 500ms 窗口内，本次翻页会被
+      // emitPageChange 误判为程序翻页，导致「返回朗读位置」提示条不出现。
+      programmaticTurns = 0;
+      lastManualTurnAt = Date.now();
+      // 手动翻页可能落回此前自动跟随经过的页号，若 lastRelocatedPage 已等于该页，
+      // 轮询会误以为「没有变化」而漏触发。置为 -1 强制下次轮询一定发出一次页变化。
+      lastRelocatedPage = -1;
+      manualTurnSeq += 1;
+    }
     if (next) await pdfRenderer.next();
     else await pdfRenderer.prev();
     return;
   }
   if (!viewRef.value) return;
   if (programmatic) programmaticTurns += 1;
-  else manualTurnSeq += 1;
+  else {
+    // 同上：手动翻页优先，清除自动跟随残留的程序翻页标记。
+    programmaticTurns = 0;
+    lastManualTurnAt = Date.now();
+    lastRelocatedPage = -1;
+    manualTurnSeq += 1;
+  }
   try {
     if (next) await viewRef.value.next();
     else await viewRef.value.prev();
@@ -1060,18 +1084,32 @@ export function atBookEnd(): boolean {
   return Boolean(r?.atEnd);
 }
 
+/**
+ * 在目标章节文档里找出记忆中的那一段：
+ * - 段落序号命中且文本对得上，直接返回；
+ * - 排版/版本差异可能让序号错位，此时按记忆文本模糊匹配，避免跳到别段；
+ * - 都失败时退回按序号取块。
+ */
+function rememberedBlock(doc: Document, loc: BlockLocation): Element | null {
+  const list = nonEmptyBlocks(doc);
+  if (!list.length) return doc.body ?? null;
+  const exact = list[Math.min(loc.index, list.length - 1)] ?? null;
+  const want = normalizeForMatch(loc.text ?? "").text;
+  if (!want) return exact;
+  if (exact && normalizeForMatch(blockText(exact)).text.includes(want)) return exact;
+  const found = list.find((b) => normalizeForMatch(blockText(b)).text.includes(want));
+  return found ?? exact;
+}
+
 export async function goToBlock(loc: BlockLocation): Promise<Element | null> {
   const view = viewRef.value;
   if (!view) return null;
   const index = loc.section >= 0 ? loc.section : 0;
-  const anchor = (doc: Document) => {
-    const nonEmpty = nonEmptyBlocks(doc);
-    return nonEmpty[Math.min(loc.index, nonEmpty.length - 1)] ?? doc.body;
-  };
+  const anchor = (doc: Document) => rememberedBlock(doc, loc) ?? doc.body;
   const current = sectionIndexOf(rendererDocuments()[0]);
   if (index === current) {
-    const blocks = collectPageBlocks().filter((p) => p.section === index);
-    const target = blocks[Math.min(loc.index, blocks.length - 1)]?.block;
+    const doc = rendererDocuments().find((d) => sectionIndexOf(d) === index);
+    const target = doc ? rememberedBlock(doc, loc) : null;
     if (!target) return null;
     programmaticTurns += 1;
     try {
@@ -1875,19 +1913,19 @@ export async function revealBlock(loc: BlockLocation): Promise<Element | null> {
   try {
     await viewRef.value.renderer?.goTo?.({
       index,
-      anchor: (doc: Document) => blockAt(doc, loc.index),
+      anchor: (doc: Document) => rememberedBlock(doc, loc) ?? doc.body,
     });
   } catch (e) {
     return null;
   }
   // goTo 是异步翻页，其返回值可能是即将渲染、尚未挂载的元素（isConnected 为 false）。
-  // 等页面稳定后，从当前真正渲染的文档中按「章节 + 章节内块序号」精确取已连接的块。
+  // 等页面稳定后，从当前真正渲染的文档中按「章节 + 段落序号/记忆文本」取已连接的块。
   for (let i = 0; i < 6; i += 1) {
     await new Promise((r) => requestAnimationFrame(() => r(null)));
   }
-  const sameSection = collectPageBlocks().filter((p) => p.section === index);
-  const exact = sameSection.find((p) => p.index === loc.index);
-  const target = (exact ?? sameSection[0])?.block ?? null;
+  const doc = rendererDocuments().find((d) => sectionIndexOf(d) === index);
+  if (!doc) return null;
+  const target = rememberedBlock(doc, loc);
   return target && target.isConnected ? target : null;
 }
 

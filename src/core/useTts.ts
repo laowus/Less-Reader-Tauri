@@ -214,7 +214,11 @@ let seq = 0;
 let runGen = 0;
 let recallTimer: ReturnType<typeof setTimeout> | null = null;
 let activeId: string | null = null;
-let pendingAudio: { id: string; url: string } | null = null;
+// 同时记录该音频对应的块与句，便于对齐「声音 / 高亮」。
+let pendingAudio: { id: string; url: string; chunk: Chunk } | null = null;
+// 正在合成/等待结果的那一句（主串行流程使用），结果回来时据此建立 pendingAudio。
+let inflightChunk: Chunk | null = null;
+let lastChunk: Chunk | null = null;
 // 预合成槽：当前句播放期间，后台先合成下一句，播完后可直接接续，消除句间停顿。
 let prefetch: { chunk: Chunk; url: string; id: string } | null = null;
 let prefetching = false;
@@ -281,37 +285,51 @@ function releasePending() {
 }
 
 function resolveLiveBlock(chunk: Chunk): Element | null {
-  if (chunk.block && chunk.block.isConnected) return chunk.block;
+  // 先按朗读记录的章节/块序号取块。用户手动翻到别的章节后，原块即便仍连接，
+  // 也已不在当前视野；dynPos 记录的才是朗读真正所在的位置。
   const section = dynPos?.section ?? -1;
   const index = dynPos?.index ?? -1;
   if (section >= 0 && index >= 0) {
     const el = blockByIndex(section, index);
     if (el) return el;
   }
+  // 定位不到时才退回原块（可能已离屏），高亮虽看不见，但朗读本身不会中断。
+  if (chunk.block && chunk.block.isConnected) return chunk.block;
   return speakingBlock && speakingBlock.isConnected ? speakingBlock : chunk.block;
 }
 
 async function markChunk(chunk: Chunk | null, gen: number) {
   if (!chunk) return;
   if (gen !== runGen) return;
-  const liveBlock = resolveLiveBlock(chunk);
-  // 朗读是动态推进的：每合成一句都要更新「朗读动态位置」。
-  // 块已连接时用 currentBlockInfo 刷新章节/块序号；块已卸载（用户翻页离开）时，
-  // 仍用当前块的增量信息更新句序号与文本，章节/块序号沿用上次有效值。
-  const info = currentBlockInfo(liveBlock);
-  dynPos = {
-    section: info ? info.section : dynPos?.section ?? 0,
-    index: info ? info.index : dynPos?.index ?? 0,
-    sentIndex: chunk.sentIndex,
-    text: chunk.text,
-  };
-  if (!liveBlock || !liveBlock.isConnected) {
+  // 高亮必须锚定在「句子真正被切分出来的那个块」chunk.block 上：
+  // chunk.sentIndex 是该块内 splitSentences 的序号，chunk.text 是该序号对应的文本。
+  // 若改用 resolveLiveBlock 推算出的块去配 chunk.sentIndex，一旦该块的段落序号与
+  // dynPos 记录的序号错位（块被重渲染、段数变化、blockAt 末位钳位等），取出的句子
+  // 就和音频/弹窗文本不是同一句，出现「声音与高亮不一致」。因此优先用 chunk.block，
+  // 并始终带上 chunk.text 作为定位文本，彻底避免两套序号互相串用。
+  const hlBlock = chunk.block && chunk.block.isConnected ? chunk.block : resolveLiveBlock(chunk);
+  if (!hlBlock || !hlBlock.isConnected) {
     console.warn("[tts] no live block for highlight", { sentIndex: chunk.sentIndex });
     return;
   }
-  if (speakingBlock !== liveBlock) speakingBlock = liveBlock;
+  // 朗读是动态推进的：每合成一句都要更新「朗读动态位置」。
+  // 用句子真实所属块 hlBlock 的章节/段落序号来刷新。块「已连接」不等于「朗读内容
+  // 仍在原章」：手动翻章后旧块常被重新渲染并保留，此时其章节号已变成当前页的章，
+  // 若照搬会把 dynPos 记成错误章节，导致「返回朗读位置」跳到手动翻到的那一章。
+  // 因此仅当块章节与已记录的章节一致（同一章内的新块）时才刷新章节/段落序号。
+  const info = currentBlockInfo(hlBlock);
+  const consistent =
+    info != null &&
+    (dynPos == null || dynPos.section < 0 || info.section === dynPos.section);
+  dynPos = {
+    section: consistent ? info.section : dynPos?.section ?? currentSectionIndex(),
+    index: consistent ? info.index : dynPos?.index ?? 0,
+    sentIndex: chunk.sentIndex,
+    text: chunk.text,
+  };
+  if (speakingBlock !== hlBlock) speakingBlock = hlBlock;
   speakingSentIndex = chunk.sentIndex;
-  highlightSentence(liveBlock, chunk.sentIndex, chunk.clip ? chunk.text : undefined);
+  highlightSentence(hlBlock, chunk.sentIndex, chunk.text || undefined);
   ttsCurrentText.value = chunk.text;
   rememberPosition();
   if (followPaused) {
@@ -320,7 +338,7 @@ async function markChunk(chunk: Chunk | null, gen: number) {
   ttsReminderVisible.value = false;
   const releaseHold = holdAutoFollow();
   try {
-    await followSentence(liveBlock, chunk.sentIndex, chunk.clip ? chunk.text : undefined);
+    await followSentence(hlBlock, chunk.sentIndex, chunk.text || undefined);
   } finally {
     releaseHold();
   }
@@ -345,8 +363,10 @@ async function onResult(payload: { id?: string; audio?: string; error?: string; 
   }
   if (!payload.audio) return;
   const url = base64ToUrl(payload.audio);
+  const chunk = inflightChunk;
+  inflightChunk = null;
   releasePending();
-  pendingAudio = { id: payload.id, url };
+  pendingAudio = { id: payload.id, url, chunk: chunk ?? lastChunk ?? { block: document.body, sentIndex: 0, text: "" } };
   const a = ensureAudio();
   a.src = url;
   ttsPlaying.value = false;
@@ -502,7 +522,8 @@ function playPrefetched(gen: number) {
   spokenCursor.set(chunk.block, chunk.sentIndex);
   syncChapterProgress(chunk.block, chunk.sentIndex);
   void markChunk(chunk, gen);
-  pendingAudio = { id, url };
+  lastChunk = chunk;
+  pendingAudio = { id, url, chunk };
   const a = ensureAudio();
   a.src = url;
   ttsPlaying.value = false;
@@ -556,6 +577,8 @@ async function requestNext() {
     }
     const id = `tts-${++seq}`;
     activeId = id;
+    inflightChunk = chunk;
+    lastChunk = chunk;
     spokenCursor.set(chunk.block, chunk.sentIndex);
     syncChapterProgress(chunk.block, chunk.sentIndex);
     const { voiceOpt, edgeVoice } = resolveVoice();
@@ -597,10 +620,99 @@ async function requestNext() {
   }
 }
 
+/**
+ * 朗读块或朗读动态位置所在章节的序号；未知时返回 -1。
+ * 注意：块「已连接」不代表还在朗读那一章——翻到下一章后，该段常随相邻页一起被
+ * 重新渲染/保留下来，所以必须与 dynPos.section（合成每句时记录的真实章节）对照，
+ * 只有两者一致才认块上的章节，否则用 dynPos 的章节。
+ */
+function speakingSection(): number {
+  const onBlock = speakingBlock && speakingBlock.isConnected ? currentBlockInfo(speakingBlock) : null;
+  if (onBlock && (dynPos == null || onBlock.section === dynPos.section)) return onBlock.section;
+  if (dynPos) return dynPos.section;
+  return onBlock?.section ?? -1;
+}
+
 function playNext() {
   activeId = null;
   ttsPlaying.value = false;
   requestNext();
+}
+
+/**
+ * 按指定文本重新合成一句音频，返回 object URL。
+ * 系统语音失败时回退在线语音，避免对齐过程直接报错中断。
+ */
+async function synthLine(line: string): Promise<string> {
+  const { voiceOpt, edgeVoice } = resolveVoice();
+  if (voiceOpt?.system && !systemFailed) {
+    try {
+      const b64 = await invoke<string>("tts_system_speak", {
+        text: line,
+        id: voiceOpt.sysId,
+        rate: ttsRate.value,
+      });
+      return base64ToUrl(b64);
+    } catch (e) {
+      console.warn("[tts] system speak failed, fallback to edge", e);
+      systemFailed = true;
+    }
+  }
+  const payload = await fetchEdgeSpeechCached({
+    lang: edgeVoice?.lang || "zh-CN",
+    text: line,
+    voice: edgeVoice?.short || ttsVoice.value,
+    rate: normalizeRate(ttsRate.value),
+  });
+  return base64ToUrl(audioToBase64(payload.audio));
+}
+
+/**
+ * 把「已合成但未播完的音频」重新对齐到当前高亮句。
+ * 回到朗读位置后，预取槽与在播音频里存的都可能是翻页期间的旧句，
+ * 若直接沿用，就会出现声音与高亮不同步。这里按新句重新合成并替换：
+ * - 预取槽命中同块同句：换掉它的音频，播完当前句即可无缝接上正确内容；
+ * - 在播音频命中：立刻用新合成的内容接替，使声音马上对齐高亮。
+ * 其余情况（音频属于更早的句子）不动，由正常播放流程自然推进到正确句。
+ */
+async function realignAudio(block: Element, sentIndex: number, line: string, gen: number) {
+  const hit = (c: Chunk | undefined): c is Chunk =>
+    Boolean(c && c.block === block && c.sentIndex === sentIndex && c.text !== line);
+  const plan = (prefetch && hit(prefetch.chunk) ? "prefetch" : null) ?? (pendingAudio && hit(pendingAudio.chunk) ? "pending" : null);
+  if (!plan) return;
+  try {
+    const url = await synthLine(line);
+    if (gen !== runGen) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    if (plan === "prefetch" && prefetch && hit(prefetch.chunk)) {
+      URL.revokeObjectURL(prefetch.url);
+      prefetch = { ...prefetch, chunk: { ...prefetch.chunk, text: line }, url };
+      if (pendingAudio && hit(pendingAudio.chunk)) {
+        // 在播音频同样指向待对齐的句：直接把预取结果提前播出，声音立刻对上高亮。
+        URL.revokeObjectURL(pendingAudio.url);
+        pendingAudio = { id: prefetch.id, url, chunk: prefetch.chunk };
+        prefetch = null;
+        activeId = pendingAudio.id;
+        audio?.pause();
+        const a = ensureAudio();
+        a.src = url;
+        void a.play().catch((e) => console.warn("[tts] realign play failed", e));
+      }
+      return;
+    }
+    if (pendingAudio && hit(pendingAudio.chunk)) {
+      URL.revokeObjectURL(pendingAudio.url);
+      pendingAudio = { ...pendingAudio, chunk: { ...pendingAudio.chunk, text: line }, url };
+      audio?.pause();
+      const a = ensureAudio();
+      a.src = url;
+      void a.play().catch((e) => console.warn("[tts] realign play failed", e));
+    }
+  } catch (e) {
+    console.warn("[tts] realign failed", e);
+  }
 }
 function rememberPosition(force = false) {
   if (!force && !ttsSpeaking.value) return;
@@ -634,21 +746,27 @@ export function handleManualPageChange() {
   if (followPaused) return;
   const block = speakingBlock && speakingBlock.isConnected ? speakingBlock : null;
   if (!block) {
-    // 朗读块所在页已被翻走（旧页 DOM 卸载，常见于翻到其他章节），
-    // 朗读内容必然不在当前页，进入暂停跟随并显示「回到朗读位置」。
-    if (ttsSpeaking.value && wantMore) {
+    // 朗读块已卸载：翻到其它章节时必然不在当前页，需要提示条；
+    // 但同一章节内若新渲染的块已承接朗读（speakingBlock 已换新），
+    // 朗读内容其实还在当前页，此时不应提示。
+    const sameSection = speakingSection() === currentSectionIndex();
+    if (!sameSection && ttsSpeaking.value && wantMore) {
       followPaused = true;
       cancelFollow();
       ttsReminderVisible.value = true;
     }
     return;
   }
+  // 章节已变而朗读块仍在：块可能落在离屏的相邻页，交给下面的可视区域判断。
+  const sectionChanged = speakingSection() !== currentSectionIndex();
   // 朗读块仍在当前可视区域内，说明朗读内容没被翻走，无需提示条。
   const rr = block.getBoundingClientRect();
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-  const stillVisible = rr.height > 0 && rr.width > 0 && rr.bottom > 0 && rr.top < vh && rr.right > 0 && rr.left < vw;
+  const inViewport = rr.height > 0 && rr.width > 0 && rr.bottom > 0 && rr.top < vh && rr.right > 0 && rr.left < vw;
   rememberPosition(true);
+  // 只有当朗读块确实落在当前可视区域内、且章节未变时，才说明朗读内容还在眼前。
+  const stillVisible = inViewport && !sectionChanged;
   if (ttsSpeaking.value && wantMore) {
     followPaused = true;
     cancelFollow();
@@ -668,16 +786,24 @@ export async function resumeSpeak() {
       const target = await revealBlock(loc);
       if (target && target.isConnected) {
         // 跳回后队列里可能残留旧页/旧章节的块实例（跨章时其 sentIndex 与新块不对应）。
-        // 清空待读队列与预取，并把朗读基准对齐到跳回的块与句，后续由 refillFromPage 续取。
+        // 清空待读队列（预取槽保留：它可能正对应待高亮的这句，由 realignAudio 校正）。
         queue = [];
-        if (prefetch) {
-          URL.revokeObjectURL(prefetch.url);
-          prefetch = null;
-        }
         speakingBlock = target;
         speakingSentIndex = loc.sentIndex ?? 0;
-        highlightSentence(target, loc.sentIndex ?? 0);
-        await followSentence(target, loc.sentIndex ?? 0);
+        // 朗读基准同步回记忆句，避免下一句记到翻页期间的动态位置。
+        const info = currentBlockInfo(target);
+        dynPos = {
+          section: info ? info.section : loc.section,
+          index: info ? info.index : loc.index,
+          sentIndex: speakingSentIndex,
+          text: sentenceOf(target, speakingSentIndex) || loc.text,
+        };
+        highlightSentence(target, speakingSentIndex);
+        // 声音与高亮对齐：翻页期间已合成的下一句/正在播的音频可能还是旧句，
+        // 这里按高亮句重新合成，让出声内容立刻跟上高亮，避免「声音与高亮不一致」。
+        const line = sentenceOf(target, speakingSentIndex);
+        if (line) await realignAudio(target, speakingSentIndex, line, runGen);
+        await followSentence(target, speakingSentIndex);
         return;
       }
     }
@@ -826,6 +952,7 @@ export async function speakFromBlock(delta: 1 | -1) {
     recallTimer = null;
   }
   activeId = null;
+  inflightChunk = null;
   queue = [];
   releasePending();
   audio?.pause();
@@ -881,6 +1008,8 @@ export function stopSpeak() {
   queue = [];
   activeId = null;
   speakingBlock = null;
+  inflightChunk = null;
+  lastChunk = null;
   spokenCursor = new WeakMap();
   ttsCurrentText.value = "";
   ttsProgress.value = { done: 0, total: 0, section: -1 };
