@@ -1,8 +1,9 @@
-<script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+﻿<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BookOpen, Code2, Download, ExternalLink, FilePenLine, FolderOpen, Github, HeartHandshake, Info, ImagePlus, RefreshCw, RotateCcw, Settings, Trash2, UploadCloud, X } from "lucide-vue-next";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -390,14 +391,21 @@ interface ReleaseInfo {
   version: string;
   notes: string;
   url: string;
+  mirrors?: string[];
   force: boolean;
 }
 
 type UpdateStatus = "idle" | "checking" | "latest" | "available" | "error";
+type UpdateDownloadState = "idle" | "downloading" | "done" | "failed";
 
 const updateStatus = ref<UpdateStatus>("idle");
 const updateError = ref("");
 const release = ref<ReleaseInfo | null>(null);
+const downloadState = ref<UpdateDownloadState>("idle");
+const downloadPercent = ref(0);
+const downloadError = ref("");
+const downloadedPath = ref("");
+let unlistenProgress: UnlistenFn | null = null;
 
 function normalizeVersion(input: string): string {
   return input.trim().replace(/^v/i, "").split(/[+\s]/)[0];
@@ -425,6 +433,7 @@ async function checkUpdate() {
   if (updateStatus.value === "checking") return;
   updateStatus.value = "checking";
   updateError.value = "";
+  resetDownload();
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
@@ -460,16 +469,80 @@ async function checkUpdate() {
   }
 }
 
-async function downloadUpdate() {
-  const url = release.value?.url || RELEASE_PAGE;
-  await openRepo(url);
+function resetDownload() {
+  downloadState.value = "idle";
+  downloadPercent.value = 0;
+  downloadError.value = "";
+  downloadedPath.value = "";
 }
+
+function installerFileName(): string {
+  const url = release.value?.url ?? "";
+  const raw = url.split("/").pop()?.split("?")[0] ?? "";
+  const lower = raw.toLowerCase();
+  if (lower.endsWith(".exe") || lower.endsWith(".msi")) return raw;
+  return `update-${release.value?.version ?? "latest"}.exe`;
+}
+
+async function downloadUpdate() {
+  if (!release.value) return;
+  if (downloadState.value === "downloading") return;
+  if (downloadState.value === "done" && downloadedPath.value) {
+    try {
+      await invoke("launch_installer", { path: downloadedPath.value });
+    } catch (e) {
+      downloadState.value = "failed";
+      downloadError.value = String(e);
+    }
+    return;
+  }
+  const primary = release.value.url || RELEASE_PAGE;
+  const urls = [primary, ...(release.value.mirrors ?? [])].filter(Boolean);
+  if (!urls.length) return;
+  downloadState.value = "downloading";
+  downloadPercent.value = 0;
+  downloadError.value = "";
+  try {
+    const path = await invoke<string>("download_update", {
+      urls,
+      filename: installerFileName(),
+    });
+    downloadedPath.value = path;
+    downloadPercent.value = 100;
+    downloadState.value = "done";
+  } catch (e) {
+    downloadState.value = "failed";
+    downloadError.value = String(e);
+  }
+}
+
+async function openDownloadPage() {
+  await openRepo(release.value?.url || RELEASE_PAGE);
+}
+
+onUnmounted(() => {
+  if (unlistenProgress) unlistenProgress();
+});
 
 onMounted(async () => {
   try {
     appVersion.value = await getVersion();
   } catch {
     // 非 Tauri 环境下保持默认值
+  }
+  try {
+    unlistenProgress = await listen<{ received: number; total: number }>(
+      "hreader:update-progress",
+      (event) => {
+        if (downloadState.value !== "downloading") return;
+        const { received, total } = event.payload;
+        if (total > 0) {
+          downloadPercent.value = Math.min(100, Math.round((received / total) * 100));
+        }
+      },
+    );
+  } catch {
+    // 忽略事件监听失败
   }
 });
 
@@ -960,6 +1033,8 @@ defineExpose({ addBooks });
                   </div>
                 </div>
 
+                <div v-if="updateStatus === 'available' && downloadState === 'downloading'" class="update-progress"><div class="update-progress-bar" :style="{ width: downloadPercent + '%' }"></div></div>
+                <div v-if="updateStatus === 'available' && downloadState === 'failed' && downloadError" class="update-download-error">{{ downloadError }}</div>
                 <div v-if="updateStatus === 'available' && release" class="update-notes">
                   <span class="update-notes-title">新版本 v{{ release.version }}</span>
                   <pre v-if="release.notes" class="update-notes-body">{{ release.notes }}</pre>
@@ -968,7 +1043,7 @@ defineExpose({ addBooks });
                 <div class="panel-note">
                   <Info :size="13" />
                   <span v-if="updateStatus === 'available'">
-                    点击「下载安装」将在浏览器打开安装包下载页，下载完成后关闭本软件并运行安装包完成更新。
+                    点击「下载安装」将在后台下载最新安装包，完成后点击「打开安装包」即可开始升级。若下载失败，可<button class="update-link" @click="openDownloadPage">改用浏览器下载</button>。
                   </span>
                   <span v-else>
                     更新信息来源于 GitHub Releases，如果检查失败，你也可以前往开源仓库手动查看。
@@ -2196,6 +2271,29 @@ defineExpose({ addBooks });
   font-size: 13px;
   font-weight: 600;
   color: #24262b;
+}
+.update-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.update-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3d6bff, #5a8bff);
+  transition: width 0.2s ease;
+}
+.update-download-error {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fdecec;
+  color: #c0392b;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
 }
 .update-notes-body {
   margin: 0;

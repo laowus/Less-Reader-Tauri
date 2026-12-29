@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use std::sync::Mutex;
 
 use tauri::ipc::Response;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 mod fonts;
 mod tts;
@@ -471,6 +471,125 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     Err("当前平台不支持打开目录".into())
 }
 
+#[derive(Clone, serde::Serialize)]
+struct UpdateProgress {
+    received: u64,
+    total: u64,
+}
+
+#[tauri::command]
+async fn download_update(
+    app: tauri::AppHandle,
+    urls: Vec<String>,
+    filename: String,
+) -> Result<String, String> {
+    if urls.is_empty() {
+        return Err("没有可用的下载地址".into());
+    }
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe_name: String = filename
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let target = dir.join(if safe_name.is_empty() { "update.exe".into() } else { safe_name });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut last_err = String::from("下载失败");
+    for url in urls.iter() {
+        let resp = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("连接下载地址失败: {e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = format!("下载地址返回 HTTP {}", resp.status());
+            continue;
+        }
+        let total = resp.content_length().unwrap_or(0);
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        let mut file = match tokio::fs::File::create(&target).await {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("创建文件失败: {e}");
+                continue;
+            }
+        };
+        use tokio::io::AsyncWriteExt;
+        let mut received: u64 = 0;
+        let mut failed = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if let Err(e) = file.write_all(&bytes).await {
+                        last_err = format!("写入文件失败: {e}");
+                        failed = true;
+                        break;
+                    }
+                    received += bytes.len() as u64;
+                    let _ = app.emit("hreader:update-progress", UpdateProgress { received, total });
+                }
+                Err(e) => {
+                    last_err = format!("下载数据中断: {e}");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let _ = file.flush().await;
+        if !failed {
+            return Ok(target.to_string_lossy().to_string());
+        }
+        let _ = std::fs::remove_file(&target);
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+fn launch_installer(path: String) -> Result<(), String> {
+    if !std::path::Path::new(&path).exists() {
+        return Err("安装包不存在".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("当前平台不支持启动安装包".into())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -499,7 +618,9 @@ pub fn run() {
             reveal_in_explorer,
             fonts::list_system_fonts,
             tts::tts_system_voices,
-            tts::tts_system_speak
+            tts::tts_system_speak,
+            download_update,
+            launch_installer
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
