@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
-import { BookOpen, Code2, ExternalLink, FilePenLine, FolderOpen, Github, HeartHandshake, Info, ImagePlus, RefreshCw, RotateCcw, Settings, Trash2, UploadCloud, X } from "lucide-vue-next";
+import { BookOpen, Code2, Download, ExternalLink, FilePenLine, FolderOpen, Github, HeartHandshake, Info, ImagePlus, RefreshCw, RotateCcw, Settings, Trash2, UploadCloud, X } from "lucide-vue-next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import WindowControls from "./WindowControls.vue";
 import wechatQr from "../assets/weichat.jpg";
@@ -232,7 +233,7 @@ function onCoverError(e: Event) {
 
 type SettingKey = "general" | "about" | "donate" | "update";
 
-const appVersion = "0.1.0";
+const appVersion = ref("0.1.0");
 
 const settingMenus: { key: SettingKey; label: string; icon: typeof Settings }[] = [
   { key: "general", label: "设置", icon: Settings },
@@ -380,6 +381,97 @@ async function openRepo(url: string) {
     window.open(url, "_blank");
   }
 }
+
+const LATEST_JSON =
+  "https://raw.githubusercontent.com/laowus/Less-Reader-Tauri/main/latest.json";
+const RELEASE_PAGE = "https://github.com/laowus/Less-Reader-Tauri/releases/latest";
+
+interface ReleaseInfo {
+  version: string;
+  notes: string;
+  url: string;
+  force: boolean;
+}
+
+type UpdateStatus = "idle" | "checking" | "latest" | "available" | "error";
+
+const updateStatus = ref<UpdateStatus>("idle");
+const updateError = ref("");
+const release = ref<ReleaseInfo | null>(null);
+
+function normalizeVersion(input: string): string {
+  return input.trim().replace(/^v/i, "").split(/[+\s]/)[0];
+}
+
+function parseVersion(input: string): number[] {
+  return normalizeVersion(input)
+    .split(".")
+    .map((p) => parseInt(p, 10) || 0);
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = pa[i] ?? 0;
+    const y = pb[i] ?? 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+async function checkUpdate() {
+  if (updateStatus.value === "checking") return;
+  updateStatus.value = "checking";
+  updateError.value = "";
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    let resp: Response;
+    try {
+      resp = await fetch(`${LATEST_JSON}?t=${Date.now()}`, {
+        signal: controller.signal,
+        cache: "no-store",
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) throw new Error(`无法获取版本信息（HTTP ${resp.status}）`);
+    const data = await resp.json();
+    const version = normalizeVersion(String(data.version ?? ""));
+    if (!version) throw new Error("未能解析版本号");
+    const info: ReleaseInfo = {
+      version,
+      notes: String(data.notes ?? ""),
+      url: String(data.url ?? RELEASE_PAGE),
+      force: !!data.force,
+    };
+    release.value = info;
+    updateStatus.value = compareVersions(version, appVersion.value) > 0 ? "available" : "latest";
+  } catch (e) {
+    updateStatus.value = "error";
+    const err = e as { name?: string; message?: string };
+    if (err?.name === "AbortError") {
+      updateError.value = "检查更新超时，请稍后重试";
+    } else {
+      updateError.value = err?.message || "检查更新失败，请稍后重试";
+    }
+  }
+}
+
+async function downloadUpdate() {
+  const url = release.value?.url || RELEASE_PAGE;
+  await openRepo(url);
+}
+
+onMounted(async () => {
+  try {
+    appVersion.value = await getVersion();
+  } catch {
+    // 非 Tauri 环境下保持默认值
+  }
+});
 
 function percentOf(progress: number | undefined): string {
   const p = Math.round((progress ?? 0) * 100);
@@ -837,17 +929,51 @@ defineExpose({ addBooks });
                   </div>
                   <div class="update-body">
                     <span class="update-current">当前版本 v{{ appVersion }}</span>
-                    <span class="update-state">更新功能正在开发中，敬请期待</span>
+                    <span class="update-state">
+                      <template v-if="updateStatus === 'checking'">正在检查更新…</template>
+                      <template v-else-if="updateStatus === 'available'">
+                        发现新版本 v{{ release?.version }}
+                      </template>
+                      <template v-else-if="updateStatus === 'latest'">已是最新版本</template>
+                      <template v-else-if="updateStatus === 'error'">{{ updateError }}</template>
+                      <template v-else>点击右侧按钮检查更新</template>
+                    </span>
                   </div>
-                  <button class="settings-action" disabled>
-                    <RefreshCw :size="14" />
-                    <span>检查更新</span>
-                  </button>
+                  <div class="update-actions">
+                    <button
+                      v-if="updateStatus === 'available'"
+                      class="settings-action"
+                      @click="downloadUpdate"
+                    >
+                      <Download :size="14" />
+                      <span>下载安装</span>
+                    </button>
+                    <button
+                      class="settings-action"
+                      :class="{ ghost: updateStatus === 'available' }"
+                      :disabled="updateStatus === 'checking'"
+                      @click="checkUpdate"
+                    >
+                      <RefreshCw :size="14" :class="{ 'update-spin': updateStatus === 'checking' }" />
+                      <span>{{ updateStatus === 'available' ? '重新检查' : '检查更新' }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="updateStatus === 'available' && release" class="update-notes">
+                  <span class="update-notes-title">新版本 v{{ release.version }}</span>
+                  <pre v-if="release.notes" class="update-notes-body">{{ release.notes }}</pre>
                 </div>
 
                 <div class="panel-note">
                   <Info :size="13" />
-                  <span>开发完成后将支持一键检查新版本并提示下载，你也可以先前往开源仓库手动查看。</span>
+                  <span v-if="updateStatus === 'available'">
+                    点击「下载安装」将在浏览器打开安装包下载页，下载完成后关闭本软件并运行安装包完成更新。
+                  </span>
+                  <span v-else>
+                    更新信息来源于 GitHub Releases，如果检查失败，你也可以前往开源仓库手动查看。
+                    <button class="update-link" @click="openRepo(RELEASE_PAGE)">前往 Releases</button>
+                  </span>
                 </div>
               </template>
             </div>
@@ -2038,6 +2164,61 @@ defineExpose({ addBooks });
 .update-state {
   font-size: 12px;
   color: #8a8f98;
+}
+.update-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.update-spin {
+  animation: update-rotate 0.9s linear infinite;
+}
+@keyframes update-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.update-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 12px;
+  background: #fff;
+}
+.update-notes-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #24262b;
+}
+.update-notes-body {
+  margin: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #5a616b;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+.update-link {
+  padding: 0;
+  margin-left: 4px;
+  border: none;
+  background: none;
+  color: #2f6feb;
+  font-size: 12px;
+  cursor: pointer;
+}
+.update-link:hover {
+  text-decoration: underline;
 }
 .donate-preview-card {
   display: flex;
