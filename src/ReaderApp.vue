@@ -1,4 +1,4 @@
-﻿﻿﻿<script setup lang="ts">
+<script setup lang="ts">
 /**
  * ReaderApp —— 独立阅读窗口的主容器组件。
  *
@@ -19,7 +19,7 @@
  */
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Headphones, ListTree, Pause, RotateCcw, Type, X } from 'lucide-vue-next'
+import { Bookmark as BookmarkIcon, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Headphones, ListTree, Highlighter, Pause, RotateCcw, Type, X } from 'lucide-vue-next'
 import WindowControls from './components/WindowControls.vue'
 import ReaderSidebar from './components/ReaderSidebar.vue'
 import ReaderStylePanel from './components/ReaderStylePanel.vue'
@@ -29,7 +29,8 @@ import { rendererDocuments } from './core/reader'
 import { useReaderTheme } from './core/useReaderTheme'
 import { useReaderFonts } from './core/useReaderFonts'
 import { touchBook, setBookCover, setBookProgress, setBookMeta } from './core/useLibrary'
-import { bookInfo, chapterLabel, closeBook, copyCfiOfSelection, error, goToFraction, goToHref, loading, openBook, percentLabel, pdfMode, progress, tocEntries, activeTocKey, refreshActiveToc, turnPage, viewRef, goToSection, hasNextSection, hasPrevSection, pagePair, clearHighlight, rebuildAndReloadCurrentBook, setActiveBookId } from './core/useReader'
+import { bookInfo, chapterLabel, closeBook, copyCfiOfSelection, error, goToFraction, goToHref, loading, openBook, percentLabel, pdfMode, progress, tocEntries, activeTocKey, refreshActiveToc, turnPage, viewRef, goToSection, hasNextSection, hasPrevSection, pagePair, clearHighlight, rebuildAndReloadCurrentBook, setActiveBookId, bookmarksOf, toggleBookmarkAtCurrent, removeBookmark, goToBookmark, isAtBookmark, bookmarkedTocKeys, relocateTick, selectionPopup, copySelection, beginHighlightSelection, cancelHighlightSelection, setHighlightColor, confirmHighlightSelection, HIGHLIGHT_COLORS, highlightsOf, removeHighlight, goToHighlight, setHighlightColorOf } from './core/useReader'
+import type { Bookmark, HighlightMark } from './core/useReader'
 import { buildWindowToken, destroyCurrentWindow, listenBookUpdated, readerBookParams } from './core/windows'
 
 // ============================ 窗口参数与标识 ============================
@@ -44,7 +45,47 @@ setActiveBookId(bookId)
 // 渲染宿主（书籍内容会挂载到这里）、侧栏开关、CFI 复制提示气泡。
 const host = ref<HTMLElement | null>(null)
 const showSidebar = ref(false)
+const sidebarTab = ref<'toc' | 'bookmark' | 'highlight'>('toc')
 const cfiTip = ref('')
+
+const bookmarks = computed(() => bookmarksOf(bookId))
+const highlightMarks = computed<HighlightMark[]>(() => highlightsOf(bookId))
+
+function onGoHighlight(mark: HighlightMark) {
+  void goToHighlight(mark)
+}
+
+function onRemoveHighlight(id: string) {
+  removeHighlight(id, bookId)
+}
+
+function onRecolorHighlight(id: string, color: string) {
+  setHighlightColorOf(id, color, bookId)
+}
+const bookmarkedTocKeysSet = computed(() => {
+  if (!readerReady.value) return new Set<number>()
+  return bookmarkedTocKeys(bookId)
+})
+const bookmarkActive = computed(() => {
+  void relocateTick.value
+  return bookmarks.value.some((b) => isAtBookmark(b.loc))
+})
+
+function onToggleBookmark() {
+  const added = toggleBookmarkAtCurrent(bookId)
+  if (added && !showSidebar.value) {
+    sidebarTab.value = 'bookmark'
+    showSidebar.value = true
+  }
+}
+
+function onGoBookmark(bookmark: Bookmark) {
+  void goToBookmark(bookmark)
+}
+
+function onRemoveBookmark(id: string) {
+  removeBookmark(bookId, id)
+}
 
 // ============================ 朗读（TTS）相关 ============================
 // 面板 / 声音列表 / 错误提示 的开关，以及从 useTts 解构出的播放状态与动作。
@@ -199,6 +240,13 @@ function nearViewerTop(clientX: number, clientY: number) {
 function onWindowMouseMove(e: MouseEvent) {
   lastMouseX = e.clientX
   lastMouseY = e.clientY
+
+  if (showSidebar.value) {
+    toolbarVisible.value = false
+    footerVisible.value = false
+    toolbarPinned.value = false
+    return
+  }
 
   const target = e.target as Node | null
   const inFooter = footerEl.value?.contains(target) === true
@@ -475,6 +523,15 @@ async function onCopyCfi() {
   cfiTip.value = cfi ? `已复制 CFI：${cfi}` : '请先在正文中选中一段文字'
   setTimeout(() => (cfiTip.value = ''), 3000)
 }
+/** 复制选中文本 */
+async function onCopySelection() {
+  await copySelection()
+}
+
+/** 确认对选中文本进行高亮 */
+async function onConfirmHighlight() {
+  await confirmHighlightSelection()
+}
 
 /** 底部进度条拖动：把 0~1000 的滑块值换算为 0~1 的比例并跳转。 */
 async function onSeek(e: Event) {
@@ -577,6 +634,10 @@ watch(showSidebar, (open) => {
   if (open) {
     refreshActiveToc()
     void scrollActiveTocIntoView()
+    toolbarVisible.value = false
+    footerVisible.value = false
+    toolbarPinned.value = false
+    selectionPopup.value.visible = false
   }
 })
 
@@ -704,13 +765,16 @@ onBeforeUnmount(() => {
   <div class="app" :class="{ dark: uiDark }" :style="themeVars">
     <div class="body">
       <!-- 左侧目录侧栏（组件）：受控于 showSidebar，点击条目冒泡 navigate 给 goToHref -->
-      <ReaderSidebar v-if="readerReady" ref="sidebarEl" :open="showSidebar" :cover-url="bookInfo.coverUrl" :title="bookInfo.title" :author="bookInfo.author" :toc-entries="tocEntries" :active-toc-key="activeTocKey" @navigate="goToHref" />
+      <ReaderSidebar v-if="readerReady" ref="sidebarEl" :open="showSidebar" :cover-url="bookInfo.coverUrl" :title="bookInfo.title" :author="bookInfo.author" :toc-entries="tocEntries" :active-toc-key="activeTocKey" :bookmarks="bookmarks" :bookmarked-toc-keys="bookmarkedTocKeysSet" :highlights="highlightMarks" :highlight-colors="HIGHLIGHT_COLORS" :tab="sidebarTab" @update:tab="sidebarTab = $event" @navigate="goToHref" @go-bookmark="onGoBookmark" @remove-bookmark="onRemoveBookmark" @go-highlight="onGoHighlight" @remove-highlight="onRemoveHighlight" @recolor-highlight="onRecolorHighlight" />
 
       <!-- 正文主区域：点击任意处触发 onReaderPointerDown，用于收起浮层/清除高亮 -->
+      <div v-if="showSidebar" class="sidebar-scrim" @click="showSidebar = false" @pointerdown.stop></div>
+
       <main ref="viewerEl" class="viewer" :style="{ background: viewerBackground }" @pointerdown="onReaderPointerDown">
         <!-- 左上角常驻章节标题：工具栏出现时淡出（.hidden） -->
         <div class="topbar-corner" :class="{ hidden: toolbarVisible }" @mousedown="startDragging" @dblclick="onToolbarDoubleClick">
-          {{ chapterLabel || bookInfo.title || '简书' }}
+          <span v-if="bookmarkActive" class="bookmark-ribbon" title="当前位置已收藏" aria-label="当前位置已收藏"></span>
+          <span class="corner-label">{{ chapterLabel || bookInfo.title || '简书' }}</span>
         </div>
         <!-- 顶部工具栏：进入显示、离开延迟隐藏；空白处可拖动窗口、双击最大化 -->
         <header ref="toolbarEl" class="toolbar" :class="{ visible: toolbarVisible }" @mouseenter="(showToolbar(), showFooter())" @mouseleave="(scheduleHideToolbar(), scheduleHideFooter())" @mousedown="startDragging" @dblclick="onToolbarDoubleClick">
@@ -721,6 +785,9 @@ onBeforeUnmount(() => {
             </button>
             <button class="tb" :class="{ active: stylePanelOpen }" :disabled="!readerReady" :title="stylePanelOpen ? '收起阅读样式' : '阅读样式'" :aria-label="stylePanelOpen ? '收起阅读样式' : '阅读样式'" @click="toggleStylePanel">
               <Type :size="25" />
+            </button>
+            <button class="tb" :disabled="!readerReady" :title="bookmarkActive ? '移除当前位置书签' : '为当前位置添加书签'" :aria-label="bookmarkActive ? '移除当前位置书签' : '为当前位置添加书签'" @click="onToggleBookmark">
+              <BookmarkIcon :size="25" />
             </button>
             <button class="tb" :disabled="!readerReady" title="复制所选内容的 CFI" aria-label="复制所选 CFI" @click="onCopyCfi">
               <Copy :size="25" />
@@ -834,6 +901,41 @@ onBeforeUnmount(() => {
 
       <!-- 全局错误提示气泡 -->
       <div v-if="error" class="error-toast">{{ error }}</div>
+      <div
+        v-if="selectionPopup.visible"
+        data-selection-popup
+        class="sel-popup"
+        :style="{ top: selectionPopup.top + 'px', left: selectionPopup.left + 'px' }"
+        @mousedown.stop
+      >
+        <div v-if="!selectionPopup.editing" class="sel-row">
+          <button class="sel-btn" title="复制" aria-label="复制" @click="onCopySelection">
+            <Copy :size="20" />
+          </button>
+          <button class="sel-btn" title="高亮" aria-label="高亮" @click="beginHighlightSelection">
+            <Highlighter :size="20" />
+          </button>
+        </div>
+        <div v-else class="sel-row sel-picker">
+          <button
+            v-for="c in HIGHLIGHT_COLORS"
+            :key="c"
+            class="sel-color"
+            :class="{ active: selectionPopup.color === c }"
+            :style="{ background: c }"
+            :title="'使用该颜色高亮'"
+            @click="setHighlightColor(c)"
+          >
+            <Check v-if="selectionPopup.color === c" :size="16" />
+          </button>
+          <button class="sel-btn sel-confirm" title="确认高亮" aria-label="确认高亮" @click="onConfirmHighlight">
+            <Check :size="20" />
+          </button>
+          <button class="sel-btn" title="取消" aria-label="取消" @click="cancelHighlightSelection">
+            <X :size="20" />
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -871,8 +973,11 @@ onBeforeUnmount(() => {
   top: 10px;
   left: 12px;
   z-index: 780;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   max-width: 44%;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ui-fg-muted, #6f6f6f);
   white-space: nowrap;
   overflow: hidden;
@@ -887,6 +992,21 @@ onBeforeUnmount(() => {
 .topbar-corner.hidden {
   opacity: 0;
   pointer-events: none;
+}
+.bookmark-ribbon {
+  flex: 0 0 auto;
+  display: inline-block;
+  width: 18px;
+  height: 26px;
+  background: #e5484d;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+  filter: drop-shadow(0 2px 3px rgba(229, 72, 77, 0.5));
+}
+.corner-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .topbar-title {
   max-width: 100%;
@@ -915,7 +1035,7 @@ onBeforeUnmount(() => {
   top: 0;
   left: 0;
   right: 0;
-  z-index: 900;
+  z-index: 905;
   display: grid;
   grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
   align-items: center;
@@ -1059,6 +1179,26 @@ onBeforeUnmount(() => {
   position: relative;
   min-height: 0;
 }
+/* 侧栏打开时的下层遮罩：覆盖正文区域使其变灰，点击收起侧栏 */
+.sidebar-scrim {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 288px;
+  z-index: 910;
+  background: rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  animation: scrim-fade-in 0.2s ease both;
+}
+@keyframes scrim-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
 /* 正文区域：侧栏右侧的阅读主区，背景来自主题的 viewerBackground */
 .viewer {
   flex: 1;
@@ -1114,7 +1254,7 @@ onBeforeUnmount(() => {
   left: 0;
   right: 0;
   bottom: 5px;
-  z-index: 900;
+  z-index: 905;
   display: grid;
   grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
   align-items: center;
@@ -1312,5 +1452,75 @@ onBeforeUnmount(() => {
 .tts-slide-enter-from.tts-reminder,
 .tts-slide-leave-to.tts-reminder {
   transform: translateX(-50%) translateY(-6px);
+}
+.sel-popup {
+  position: fixed;
+  z-index: 9999;
+  transform: translate(-50%, -100%);
+  margin-top: -10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.sel-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  background: var(--ui-menu-bg, #333);
+  border-radius: 12px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}
+
+.sel-picker {
+  gap: 6px;
+}
+
+.sel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: #f2f2f2;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.sel-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.sel-btn.sel-confirm {
+  background: rgba(127, 209, 163, 0.22);
+}
+
+.sel-btn.sel-confirm:hover {
+  background: rgba(127, 209, 163, 0.36);
+}
+
+.sel-color {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+  color: #1a1a1a;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.sel-color:hover {
+  transform: scale(1.08);
+}
+
+.sel-color.active {
+  border-color: #fff;
+  transform: scale(1.12);
 }
 </style>
